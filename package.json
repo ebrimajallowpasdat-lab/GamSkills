@@ -1,0 +1,20 @@
+{
+  "name": "gamskills",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GamSkills local worker marketplace",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "admin:create": "node scripts/create-admin.js",
+    "admin:create:supabase": "node scripts/create-admin-supabase.js",
+    "build:netlify": "node scripts/build-netlify.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.57.0",
+    "sharp": "^0.35.6"
+  }
+}

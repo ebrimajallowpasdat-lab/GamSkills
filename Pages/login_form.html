@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Log in | GamSkills</title>
+    <link rel="stylesheet" href="/colors/index.dev.css">
+    <link rel="stylesheet" href="/colors/cardentials.css">
+</head>
+<body>
+    <main class="auth-card">
+        <a class="brand-link" href="/index.html">Gam<span>Skills</span></a>
+        <h1>Log in</h1>
+        <p>Use the phone number and password for your account.</p>
+        <form id="login-form">
+            <label for="login-phone">Phone number</label>
+            <input id="login-phone" name="phone" type="tel" autocomplete="tel" required>
+            <label for="login-password">Password</label>
+            <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+            <button type="submit">Log in</button>
+            <p class="form-message" role="status" aria-live="polite"></p>
+        </form>
+        <p><a href="/Pages/reset_password.html">Forgot your password? Contact the GamSkills admin for a recovery code.</a></p>
+        <p>Need an account? Sign up as a <a href="/Pages/Signup_client.html">client</a> or a <a href="/Pages/signup.html">worker</a>.</p>
+    </main>
+    <script src="/javascript/app.js" defer></script>
+</body>
+</html>

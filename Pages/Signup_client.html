@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Client sign up | GamSkills</title>
+    <link rel="stylesheet" href="/colors/index.dev.css">
+    <link rel="stylesheet" href="/colors/cardentials.css">
+</head>
+<body>
+    <main class="auth-card">
+        <a class="brand-link" href="/index.html">Gam<span>Skills</span></a>
+        <h1>Create a client account</h1>
+        <p>Sign up to contact skilled workers and follow your requests.</p>
+        <form id="register-form" data-role="client">
+            <label for="client-name">Name</label>
+            <input id="client-name" name="name" autocomplete="name" minlength="2" maxlength="80" required>
+            <label for="client-phone">Phone number</label>
+            <input id="client-phone" name="phone" type="tel" autocomplete="tel" required>
+            <label for="client-password">Password</label>
+            <input id="client-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+            <label for="client-confirm-password">Confirm password</label>
+            <input id="client-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" minlength="8" required>
+            <button type="submit">Create account</button>
+            <p class="form-message" role="status" aria-live="polite"></p>
+        </form>
+        <p>Already have an account? <a href="/Pages/login_form.html">Log in</a></p>
+    </main>
+    <script src="/javascript/app.js" defer></script>
+</body>
+</html>

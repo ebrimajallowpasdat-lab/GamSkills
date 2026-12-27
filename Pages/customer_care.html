@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Customer care | GamSkills</title>
+    <link rel="stylesheet" href="/colors/index.dev.css">
+    <link rel="stylesheet" href="/colors/cardentials.css">
+</head>
+<body>
+    <main class="auth-card">
+        <a class="brand-link" href="/index.html">Gam<span>Skills</span></a>
+        <h1>Customer care</h1>
+        <p>Contact us, suggest a skill or location that is missing, or leave feedback. Your message and contact details will be saved for the GamSkills admin to review.</p>
+        <form id="customer-care-form">
+            <label for="care-name">Your name</label>
+            <input id="care-name" name="name" autocomplete="name" minlength="2" maxlength="80" required>
+            <label for="care-phone">Phone number for follow-up</label>
+            <input id="care-phone" name="phone" type="tel" autocomplete="tel" required>
+            <label for="care-category">What would you like to do?</label>
+            <select id="care-category" name="category" required>
+                <option value="support">Contact customer care</option>
+                <option value="missing_service">Suggest a missing skill or location</option>
+                <option value="feedback">Leave feedback or a review</option>
+            </select>
+            <label for="care-skill">Skill not found (optional)</label>
+            <input id="care-skill" name="skill" maxlength="80">
+            <label for="care-location">Location not found (optional)</label>
+            <input id="care-location" name="location" maxlength="120">
+            <label for="care-message">Message or review</label>
+            <textarea id="care-message" name="message" rows="5" minlength="5" maxlength="2000" required></textarea>
+            <button type="submit">Send to customer care</button>
+            <p class="form-message" role="status" aria-live="polite"></p>
+        </form>
+        <p><a href="/index.html">Back to GamSkills</a></p>
+    </main>
+    <script src="/javascript/app.js" defer></script>
+</body>
+</html>

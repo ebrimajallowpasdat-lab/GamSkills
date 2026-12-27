@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>My profile | GamSkills</title>
+    <link rel="stylesheet" href="/colors/index.dev.css">
+    <link rel="stylesheet" href="/colors/cardentials.css">
+</head>
+<body data-page="profile">
+    <header class="top-bar">
+        <div class="logo-row">
+            <img src="/images/logo.webp" alt="GamSkills" class="logo-img">
+            <div>
+                <div class="logo-text">Gam<span>Skills</span></div>
+                <div class="logo-sub">Your account profile</div>
+            </div>
+        </div>
+    </header>
+    <main class="page-content">
+        <section class="auth-card">
+            <h1>My profile</h1>
+            <section class="avatar-section">
+                <img id="avatar-preview" class="profile-avatar" alt="Your profile photo" hidden>
+                <p id="avatar-placeholder">Add a clear photo of your face so people can recognize you.</p>
+                <form id="avatar-form">
+                    <label for="avatar-file">Profile photo (JPEG, PNG, or WebP; max 4 MB)</label>
+                    <input id="avatar-file" name="photo" type="file" accept="image/jpeg,image/png,image/webp" required>
+                    <button type="submit">Upload photo</button>
+                    <button id="remove-avatar" type="button" class="secondary-button" hidden>Remove photo</button>
+                    <p class="form-message" role="status" aria-live="polite"></p>
+                </form>
+            </section>
+            <section id="worker-profile-fields" hidden>
+                <h2>Worker details</h2>
+                <p>These details are shown to clients after your application is approved.</p>
+                <p id="application-status" class="page-message" role="status" aria-live="polite"></p>
+                <form id="profile-form">
+                    <label for="profile-name">Name</label>
+                    <input id="profile-name" name="name" minlength="2" maxlength="80" required>
+                    <label for="profile-skill">Skill or service</label>
+                    <input id="profile-skill" name="skill" maxlength="80" required>
+                    <label for="profile-location">Location</label>
+                    <input id="profile-location" name="location" maxlength="120" required>
+                    <label for="profile-description">Description</label>
+                    <textarea id="profile-description" name="description" maxlength="500" rows="4"></textarea>
+                    <label for="profile-price">Price (optional)</label>
+                    <input id="profile-price" name="price" maxlength="80">
+                    <button type="submit">Save worker profile</button>
+                    <p class="form-message" role="status" aria-live="polite"></p>
+                </form>
+            </section>
+        </section>
+    </main>
+    <footer class="bottom-bar">
+        <a href="/index.html">🏠<br>Home</a>
+        <a id="profile-inbox-link" href="/Pages/inbox.html" hidden>📨<br>Inbox</a>
+        <button id="logout-button" type="button">Log out</button>
+    </footer>
+    <script src="/javascript/app.js" defer></script>
+</body>
+</html>

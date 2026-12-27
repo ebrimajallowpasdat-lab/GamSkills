@@ -1,0 +1,42 @@
+#error-message{
+    text-align: center;
+    justify-content: center;
+    display: flex;
+    color: hsl(0, 2%, 48%);
+   margin-top: 20px;
+}
+.top-bar #wel-message{
+    margin-left: 30px;
+    margin-bottom: auto;
+    color: hsl(120, 41%, 38%);
+    font-size: 20px;
+    font-style: normal;
+    font-family: arial, sans-serif;
+}
+.message-box {
+    background: rgb(209, 196, 196);
+    height: 60px;
+    
+    border-radius: 15px;
+    box-shadow: 4px 5px 5px;
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 20px;
+    padding: 10px;
+   
+}
+.message-box h3{
+    margin-left: 60px;
+    margin-top:-50px ;
+    color: black;
+    font-weight: bold;
+    font-size: 20px;
+    
+}
+.message-box p{
+   margin-left: 70px;
+    margin-top:-12px ;
+    color: hsl(0, 34%, 23%); 
+    font-style: italic;
+
+}

@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+    
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GamSkills</title>
+    <meta property="og:title"
+    content="GamSkills - Find Skilled Workers Around You">
+    <meta property="og:description"
+    content="Welcome to GamSkills, find all the skillful people around your area.">
+    <meta property="og:image"
+    content="https://gamskills.top/images/logo.webp">
+    <meta property="og:type"
+    content="website">
+    <meta name="twitter:card"
+    content="Sumarry_large_image">
+    <link rel="icon" href="/images/logo.webp">
+    <link rel="stylesheet" href="/colors/index.dev.css">
+</head>
+<body>
+<div id="rolepopup" class="role-popup" role="dialog" aria-modal="true" aria-labelledby="role-popup-title" hidden>
+    <div class="role-popup-card">
+        <h2 id="role-popup-title">Welcome to GamSkills</h2>
+        <p>Are you looking for a skilled worker or offering your skills?</p>
+        <a class="button-link" href="/Pages/Signup_client.html">I am a client</a>
+        <a class="button-link" href="/Pages/signup.html">I am a skill worker</a>
+        <a class="button-link" href="/Pages/customer_care.html">Contact customer care</a>
+        <button type="button" id="browse-as-guest">Browse first</button>
+    </div>
+</div>
+
+<header class="top-bar">
+    <div class="logo-row">
+        <img src="/images/logo.webp" alt="GamSkills" class="logo-img">
+        <div>
+            <div class="logo-text">Gam<span>Skills</span></div>
+            <div class="logo-sub">Find skilled workers near you</div>
+        </div>
+    </div>
+    <nav class="account-nav" aria-label="Account">
+        <a id="login-link" href="/Pages/login_form.html">Log in</a>
+        <a id="signup-link" href="/Pages/Signup_client.html">Sign up as client</a>
+        <a id="worker-signup-link" href="/Pages/signup.html">Join as a worker</a>
+        <span id="account-name" hidden></span>
+        <a id="admin-link" href="/Pages/admin.html" hidden>Review applications</a>
+        <button id="logout-button" type="button" hidden>Log out</button>
+    </nav>
+</header>
+
+<main class="page-content">
+    <section class="welcome">
+        <h1>Find skilled people in your area</h1>
+        <p>Search local workers, view their services, and send a work request.</p>
+        <a class="button-link" href="/Pages/customer_care.html">Contact customer care</a>
+    </section>
+    <p id="worker-review-notice" class="review-notice" hidden></p>
+    <form id="worker-search" class="search-form">
+        <label for="select-skill">Skill</label>
+        <select id="select-skill">
+            <option value="">All skills</option>
+            <option value="barber">Barber</option>
+            <option value="tailor">Tailor</option>
+            <option value="mechanic">Mechanic</option>
+            <option value="welder">Welder</option>
+            <option value="carpenter">Carpenter</option>
+        </select>
+        <label for="search-skills">Location</label>
+        <input id="search-skills" type="search" placeholder="e.g. Brikama">
+        <button type="submit">Search workers</button>
+    </form>
+    <p id="page-message" class="page-message" role="status" aria-live="polite"></p>
+    <section id="worker-list" class="worker-list" aria-label="Available workers" aria-live="polite"></section>
+</main>
+
+<dialog id="request-dialog" class="request-dialog">
+    <form id="contact-form">
+        <h2>Contact <span id="request-worker-name"></span></h2>
+        <p>Describe the work you need. Your request will appear in your inbox.</p>
+        <input id="request-worker-id" type="hidden">
+        <label for="request-message">Message</label>
+        <textarea id="request-message" rows="5" minlength="5" maxlength="2000" required></textarea>
+        <div class="dialog-actions">
+            <button type="button" id="cancel-request" class="secondary-button">Cancel</button>
+            <button type="submit">Send request</button>
+        </div>
+        <p id="contact-message" role="status"></p>
+    </form>
+</dialog>
+
+<footer class="bottom-bar">
+    <a href="/index.html" aria-current="page">🏠<br>Home</a>
+    <a id="inbox-link" href="/Pages/inbox.html" hidden>📨<br>Inbox</a>
+    <a id="profile-link" href="/Pages/profile.html" hidden>👤<br><span id="profile-link-label">Profile</span></a>
+</footer>
+<script src="/javascript/app.js" defer></script>
+</body>
+</html>

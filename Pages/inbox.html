@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Requests | GamSkills</title>
+    <link rel="stylesheet" href="/colors/index.dev.css">
+    <link rel="stylesheet" href="/colors/messages.css">
+</head>
+<body data-page="inbox">
+    <header class="top-bar">
+        <div class="logo-row">
+            <img src="/images/logo.webp" alt="GamSkills" class="logo-img">
+            <div>
+                <div class="logo-text">Gam<span>Skills</span></div>
+                <div class="logo-sub">Your work requests</div>
+            </div>
+        </div>
+    </header>
+    <main class="page-content">
+        <h1 id="inbox-title">Requests</h1>
+        <p id="page-message" class="page-message" role="status" aria-live="polite"></p>
+        <section id="request-list" class="request-list" aria-live="polite"></section>
+    </main>
+    <footer class="bottom-bar">
+        <a href="/index.html">🏠<br>Home</a>
+        <a href="/Pages/profile.html" id="inbox-profile-link" hidden>👤<br><span id="inbox-profile-label">Profile</span></a>
+        <a href="/Pages/admin.html" id="inbox-admin-link" hidden>Review applications</a>
+        <button id="logout-button" type="button">Log out</button>
+    </footer>
+    <script src="/javascript/app.js" defer></script>
+</body>
+</html>

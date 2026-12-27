@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Worker sign up | GamSkills</title>
+    <link rel="stylesheet" href="/colors/index.dev.css">
+    <link rel="stylesheet" href="/colors/cardentials.css">
+</head>
+<body>
+    <main class="auth-card">
+        <a class="brand-link" href="/index.html">Gam<span>Skills</span></a>
+        <h1>Create a worker account</h1>
+        <p>Set up your profile so clients can find and contact you.</p>
+        <form id="register-form" data-role="worker">
+            <label for="worker-name">Name</label>
+            <input id="worker-name" name="name" autocomplete="name" minlength="2" maxlength="80" required>
+            <label for="worker-skill">Skill or service</label>
+            <input id="worker-skill" name="skill" maxlength="80" required>
+            <label for="worker-location">Location</label>
+            <input id="worker-location" name="location" autocomplete="address-level2" maxlength="120" required>
+            <label for="worker-description">Description</label>
+            <textarea id="worker-description" name="description" maxlength="500" rows="3"></textarea>
+            <label for="worker-price">Price (optional)</label>
+            <input id="worker-price" name="price" maxlength="80" placeholder="e.g. D150 per cut">
+            <label for="worker-phone">Phone number</label>
+            <input id="worker-phone" name="phone" type="tel" autocomplete="tel" required>
+            <label for="worker-password">Password</label>
+            <input id="worker-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+            <label for="worker-confirm-password">Confirm password</label>
+            <input id="worker-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" minlength="8" required>
+            <button type="submit">Create worker profile</button>
+            <p class="form-message" role="status" aria-live="polite"></p>
+        </form>
+        <p>Already have an account? <a href="/Pages/login_form.html">Log in</a></p>
+    </main>
+    <script src="/javascript/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Worker applications | GamSkills</title>
+    <link rel="stylesheet" href="/colors/index.dev.css">
+    <link rel="stylesheet" href="/colors/cardentials.css">
+</head>
+<body data-page="admin">
+    <header class="top-bar">
+        <div class="logo-row">
+            <img src="/images/logo.webp" alt="GamSkills" class="logo-img">
+            <div>
+                <div class="logo-text">Gam<span>Skills</span></div>
+                <div class="logo-sub">Private administrator review</div>
+            </div>
+        </div>
+    </header>
+    <main class="page-content">
+        <h1>Worker applications</h1>
+        <p>Contact each applicant and review their skill and location before granting marketplace access. Record only the verification outcome; do not request or upload identity documents here.</p>
+        <p id="page-message" class="page-message" role="status" aria-live="polite"></p>
+        <section id="application-list" class="application-list" aria-label="Worker applications"></section>
+        <section class="admin-section">
+            <h2>Customer care and suggestions</h2>
+            <p>Support messages, feedback, and requests for missing skills or locations are stored here.</p>
+            <section id="customer-care-list" class="application-list" aria-label="Customer care submissions"></section>
+        </section>
+        <section class="admin-section">
+            <h2>Worker accounts</h2>
+            <p>Owners can permanently remove worker accounts and their requests.</p>
+            <section id="admin-worker-list" class="application-list" aria-label="Worker accounts"></section>
+        </section>
+        <section id="admin-management" class="admin-section" hidden>
+            <h2>Account recovery</h2>
+            <p>Passwords cannot be viewed. Verify the person using their registered phone number, then give them this one-time recovery code privately. It expires after 15 minutes.</p>
+            <form id="admin-recovery-form" class="admin-form">
+                <label for="reset-account-phone">Account phone number</label>
+                <input id="reset-account-phone" name="phone" type="tel" required>
+                <button type="submit">Create one-time recovery code</button>
+                <p class="form-message" role="status" aria-live="polite"></p>
+            </form>
+            <div id="recovery-result" class="recovery-result" hidden>
+                <p>Give this code to the verified account holder now. It will not be shown again.</p>
+                <output id="recovery-code" class="recovery-code"></output>
+                <p id="recovery-expiry"></p>
+                <button id="copy-recovery-code" type="button">Copy code</button>
+            </div>
+            <h2>Minor administrators</h2>
+            <p>Minor admins can review applications but cannot create admins or delete workers.</p>
+            <form id="minor-admin-form" class="admin-form">
+                <label for="minor-admin-name">Name</label>
+                <input id="minor-admin-name" name="name" minlength="2" maxlength="80" required>
+                <label for="minor-admin-phone">Phone number</label>
+                <input id="minor-admin-phone" name="phone" type="tel" required>
+                <label for="minor-admin-password">Initial password (12 characters minimum)</label>
+                <input id="minor-admin-password" name="password" type="password" minlength="12" required>
+                <button type="submit">Add minor admin</button>
+                <p class="form-message" role="status" aria-live="polite"></p>
+            </form>
+            <section id="admin-list" class="application-list" aria-label="Administrator accounts"></section>
+        </section>
+    </main>
+    <footer class="bottom-bar">
+        <a href="/index.html">🏠<br>Home</a>
+        <button id="logout-button" type="button">Log out</button>
+    </footer>
+    <script src="/javascript/app.js" defer></script>
+</body>
+</html>

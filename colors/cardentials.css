@@ -1,0 +1,101 @@
+.login-box{
+    margin-top: 100px;
+    text-align: center;
+    box-shadow: 3px 6px 6px ;
+    padding: 10px;
+    border-radius: 10px;
+    background-color: white;
+}
+.login-box span{
+    color: orange;
+}
+.login-box input{
+    border-radius: 5px;
+    box-shadow: 3px 5px 0px black;
+    height: 30px;
+    width:  200px;
+    background-color: black;
+    color: white;
+    font-size: 20px;
+    text-align: center;
+    border-color: rgb(53, 31, 150);
+}
+.login-box ::placeholder{
+    color: white;
+}
+body{
+    background-color: rgb(187, 174, 174);
+}
+
+.login-box button{
+    width: 250px;
+    height: 40px;
+    box-shadow: 5px 1px 8px ;
+    background-color: green;
+    border-radius: 20px;
+    font-size: 30px;
+    font-family: sans-serif;
+    font-style: oblique;
+    cursor: pointer;
+    border-top: brown;
+    border-bottom: blue;
+}
+.login-box a{
+    color: rgb(71, 36, 29);
+    cursor: pointer;
+}
+.auth-card{
+    width: min(calc(100% - 32px), 520px);
+    margin: 36px auto 110px;
+    padding: 24px;
+    box-sizing: border-box;
+    border-radius: 14px;
+    background: white;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.14);
+}
+.auth-card h1{
+    margin-bottom: 8px;
+}
+.auth-card > p{
+    color: #555;
+    line-height: 1.5;
+}
+.brand-link{
+    color: #222;
+    font-size: 26px;
+    font-weight: bold;
+    text-decoration: none;
+}
+.brand-link span{
+    color: #eab308;
+}
+.auth-card form{
+    display: grid;
+    gap: 8px;
+    margin-top: 20px;
+}
+.auth-card form label{
+    margin-top: 7px;
+    color: #333;
+    box-shadow: none;
+    text-decoration: none;
+}
+.auth-card form input,
+.auth-card form select,
+.auth-card form textarea{
+    width: 100%;
+    box-sizing: border-box;
+    padding: 11px;
+    border: 1px solid #bbb;
+    border-radius: 7px;
+    background: white;
+    color: #222;
+    font: inherit;
+}
+.auth-card form button{
+    margin-top: 12px;
+}
+.auth-card .form-message{
+    min-height: 1.2em;
+    margin: 4px 0;
+}
