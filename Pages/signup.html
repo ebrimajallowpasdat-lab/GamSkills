@@ -21,10 +21,10 @@
             <input id="worker-location" name="location" autocomplete="address-level2" maxlength="120" required>
             <label for="worker-description">Description</label>
             <textarea id="worker-description" name="description" maxlength="500" rows="3"></textarea>
-            <label for="worker-price">Price (optional)</label>
-            <input id="worker-price" name="price" maxlength="80" placeholder="e.g. D150 per cut">
+            <label for="worker-price" hidden>Price (optional) </label>
+            <input id="worker-price" name="price" maxlength="80" placeholder="e.g. D150 per cut" hidden>
             <label for="worker-phone">Phone number</label>
-            <input id="worker-phone" name="phone" type="tel" autocomplete="tel" required>
+            <input id="worker-phone" name="phone" type="tel" autocomplete="tel" required placeholder="8********" maxlength="9">
             <label for="worker-password">Password</label>
             <input id="worker-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
             <label for="worker-confirm-password">Confirm password</label>

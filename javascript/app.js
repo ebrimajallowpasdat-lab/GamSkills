@@ -813,7 +813,7 @@ function renderAgreementControls(card, request, role) {
         }
         if (agreement.workerPaymentConfirmed) {
             agreementButton(panel, "Approve completed work", async () => {
-                if (!window.confirm("Confirm the completed job? The worker keeps the direct payment; a separate 10% GamSkills fee will then be due.")) return;
+                if (!window.confirm("Confirm the completed job? The worker keeps the direct payment; a separate 2% GamSkills fee will then be due.")) return;
                 try {
                     await apiRequest(`/api/agreements/${agreement.id}/approve`, { method: "POST", body: "{}" });
                     await loadRequests();
