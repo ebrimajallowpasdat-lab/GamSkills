@@ -32,7 +32,28 @@
             <p>Owners can permanently remove worker accounts and their requests.</p>
             <section id="admin-worker-list" class="application-list" aria-label="Worker accounts"></section>
         </section>
+        <section class="admin-section">
+            <h2>Marketplace conversations</h2>
+            <p>Participants are told that administrators may review conversations to resolve service and payment issues. Voice notes are included.</p>
+            <section id="admin-conversation-list" class="application-list" aria-label="Marketplace conversations"></section>
+        </section>
+        <section class="admin-section">
+            <h2>Agreements and disputes</h2>
+            <p>GamSkills does not receive or hold job payments. Clients pay workers directly; both parties confirm the transfer in the app. For disputes, review the evidence and conversation, then mark the job complete (making the separate 10% fee due) or waive the fee. Any direct-payment refund must be arranged by the client and worker.</p>
+            <section id="admin-agreement-list" class="application-list" aria-label="Work agreements"></section>
+        </section>
         <section id="admin-management" class="admin-section" hidden>
+            <h2>Referral links</h2>
+            <p>Create a tracked link for a promoter. Visits and sign-ups are attributed to the promoter name and phone number you enter.</p>
+            <form id="referral-form" class="admin-form">
+                <label for="referral-promoter-name">Promoter name</label>
+                <input id="referral-promoter-name" name="promoterName" minlength="2" maxlength="80" required>
+                <label for="referral-promoter-phone">Promoter phone</label>
+                <input id="referral-promoter-phone" name="promoterPhone" type="tel" required>
+                <button type="submit">Create referral link</button>
+                <p class="form-message" role="status" aria-live="polite"></p>
+            </form>
+            <section id="referral-list" class="application-list" aria-label="Referral links"></section>
             <h2>Account recovery</h2>
             <p>Passwords cannot be viewed. Verify the person using their registered phone number, then give them this one-time recovery code privately. It expires after 15 minutes.</p>
             <form id="admin-recovery-form" class="admin-form">

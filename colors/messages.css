@@ -40,3 +40,265 @@
     font-style: italic;
 
 }
+.portfolio-section{
+    margin-top:32px;
+}
+.portfolio-section form{
+    display:grid;
+    gap:10px;
+    max-width:480px;
+    margin:16px 0;
+}
+.portfolio-section input,
+.portfolio-section textarea,
+.chat-compose textarea{
+    width:100%;
+    box-sizing:border-box;
+    padding:10px;
+    border:1px solid #bbb;
+    border-radius:8px;
+    font:inherit;
+}
+.portfolio-grid{
+    display:grid;
+    grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));
+    gap:14px;
+}
+.portfolio-card{
+    display:grid;
+    gap:10px;
+    align-content:start;
+    padding:14px;
+    border:1px solid #e0e0e0;
+    border-radius:12px;
+    background:#fff;
+}
+.portfolio-card img{
+    width:100%;
+    aspect-ratio:4/3;
+    border-radius:8px;
+    object-fit:cover;
+}
+.portfolio-card p{
+    margin:0;
+    overflow-wrap:anywhere;
+}
+.portfolio-comments{
+    display:grid;
+    gap:8px;
+    padding-top:10px;
+    border-top:1px solid #eee;
+}
+.portfolio-comments form{
+    display:grid;
+    gap:8px;
+}
+.portfolio-comments textarea{
+    width:100%;
+    box-sizing:border-box;
+    padding:8px;
+    border:1px solid #bbb;
+    border-radius:8px;
+    font:inherit;
+}
+.chat-dialog{
+    width:min(94vw,620px);
+    max-height:88dvh;
+    border:0;
+    border-radius:16px;
+    padding:0;
+}
+.chat-dialog::backdrop{
+    background:rgba(0,0,0,.6);
+}
+.chat-panel{
+    display:grid;
+    grid-template-rows:auto auto minmax(180px,1fr) auto;
+    gap:12px;
+    max-height:88dvh;
+    padding:18px;
+}
+.chat-header{
+    display:flex;
+    align-items:flex-start;
+    justify-content:space-between;
+    gap:12px;
+}
+.chat-header h2,
+.chat-header p{
+    margin:0 0 6px;
+}
+.chat-header p{
+    color:#666;
+    font-size:14px;
+}
+.chat-messages{
+    display:grid;
+    align-content:start;
+    gap:10px;
+    min-height:140px;
+    max-height:42dvh;
+    overflow:auto;
+    padding:12px;
+    border-radius:12px;
+    background:#f2f4f3;
+}
+.chat-bubble{
+    width:fit-content;
+    max-width:88%;
+    padding:10px 13px;
+    border-radius:14px;
+    background:#fff;
+    overflow-wrap:anywhere;
+}
+.chat-bubble.own-message{
+    justify-self:end;
+    background:#dcf8c6;
+}
+.chat-bubble p{
+    margin:0 0 6px;
+    white-space:pre-wrap;
+}
+.chat-bubble time{
+    color:#697166;
+    font-size:11px;
+}
+.chat-bubble audio{
+    max-width:100%;
+}
+.chat-compose{
+    display:grid;
+    gap:8px;
+}
+.chat-actions{
+    display:flex;
+    justify-content:flex-end;
+    flex-wrap:wrap;
+    gap:8px;
+}
+.chat-actions button,
+.portfolio-card button{
+    padding:9px 12px;
+    border:0;
+    border-radius:8px;
+    background:#ffde59;
+    font-weight:bold;
+    cursor:pointer;
+}
+.chat-actions .secondary-button,
+.portfolio-card .secondary-button{
+    background:#e8e8e8;
+}
+.rating-select{
+    display:flex;
+    align-items:center;
+    gap:8px;
+}
+.rating-select select{
+    width:auto;
+}
+.public-worker-profile{
+    display:grid;
+    gap:14px;
+}
+.public-worker-header{
+    display:flex;
+    align-items:center;
+    gap:16px;
+    padding:20px;
+    border:1px solid #e0e0e0;
+    border-radius:14px;
+    background:#fff;
+}
+.public-worker-header img{
+    width:96px;
+    height:96px;
+    border-radius:50%;
+    object-fit:cover;
+}
+.public-worker-header h1,
+.public-worker-header p{
+    margin:5px 0;
+}
+.review-card{
+    padding:12px;
+    border-radius:10px;
+    background:#fff7dc;
+}
+@media(max-width:520px){
+    .chat-dialog{
+        width:100vw;
+        max-width:none;
+        max-height:92dvh;
+        margin:auto 0 0;
+        border-radius:16px 16px 0 0;
+    }
+    .chat-panel{
+        max-height:92dvh;
+        padding:14px;
+    }
+}
+.agreement-panel{
+    margin:18px 0;
+    padding:18px;
+    border:1px solid #e0e0e0;
+    border-radius:12px;
+    background:#fff;
+}
+.agreement-form{
+    display:grid;
+    gap:8px;
+    max-width:520px;
+    margin:14px 0;
+}
+.agreement-form input,
+.agreement-form textarea{
+    width:100%;
+    box-sizing:border-box;
+    padding:10px;
+    border:1px solid #bbb;
+    border-radius:8px;
+    font:inherit;
+}
+.agreement-form button,
+.agreement-panel button{
+    justify-self:start;
+    padding:10px 14px;
+    border:0;
+    border-radius:8px;
+    background:#ffde59;
+    font-weight:bold;
+    cursor:pointer;
+}
+.agreement-panel .secondary-button{
+    background:#e8e8e8;
+}
+.payment-notice{
+    margin:16px 0;
+    padding:14px;
+    border-left:4px solid #ffde59;
+    background:#fff9dc;
+}
+.evidence-grid{
+    display:grid;
+    grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));
+    gap:12px;
+}
+.evidence-grid figure{
+    margin:0;
+}
+.evidence-grid img{
+    width:100%;
+    aspect-ratio:4/3;
+    border-radius:8px;
+    object-fit:cover;
+}
+.evidence-grid figcaption{
+    margin-top:6px;
+    color:#555;
+}
+.admin-payment-actions{
+    display:flex;
+    flex-wrap:wrap;
+    gap:8px;
+}

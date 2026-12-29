@@ -3,13 +3,16 @@
 const crypto = require("node:crypto");
 const { promisify } = require("node:util");
 const { createClient } = require("@supabase/supabase-js");
-const sharp = require("sharp");
+const { InvalidImageError, normalizeImage } = require("../../api/media");
+const { WaveApiError, createCheckoutSession, getCheckoutSession } = require("../../api/wave");
 
 const scrypt = promisify(crypto.scrypt);
 const SESSION_COOKIE = "gamskills_session";
 const SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = 32 * 1024;
 const MAX_PROFILE_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_VOICE_NOTE_BYTES = 1.5 * 1024 * 1024;
+const WAVE_CURRENCY = process.env.WAVE_CURRENCY || "GMD";
 
 class HttpError extends Error {
     constructor(status, message) {
@@ -220,8 +223,32 @@ async function createSession(userId) {
     return { user: safeUser(user), cookie: sessionCookie(token) };
 }
 
+async function releaseAgreement(db, agreementId, expectedStatus) {
+    let result;
+    try {
+        result = await resultOf(db.rpc("release_gamskills_agreement", {
+            p_agreement_id: agreementId,
+            p_expected_status: expectedStatus,
+            p_now: Date.now()
+        }));
+    } catch (error) {
+        if (error && error.code === "P0001") {
+            throw new HttpError(409, "This agreement can no longer release funds.");
+        }
+        throw error;
+    }
+    const released = Array.isArray(result) ? result[0] : result;
+    if (!released) throw new HttpError(409, "This agreement can no longer release funds.");
+    return {
+        commissionGmd: Number(released.commission_gmd),
+        workerCreditGmd: 0
+    };
+}
+
 function errorResponse(error) {
-    if (error instanceof HttpError) return json(error.status, { error: error.message });
+    if (error instanceof HttpError || error instanceof InvalidImageError) {
+        return json(error.status, { error: error.message });
+    }
     if (error && error.code === "23505") {
         return json(409, { error: "An account with this phone number already exists." });
     }
@@ -286,32 +313,7 @@ async function handleApi(event, pathname, searchParams) {
             throw new HttpError(403, "Administrators cannot upload profile photos.");
         }
         const body = await parseBody(event, Math.ceil(MAX_PROFILE_IMAGE_BYTES * 4 / 3) + 4096);
-        if (typeof body.image !== "string" ||
-            !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(body.image)) {
-            throw new HttpError(400, "Choose a valid JPEG, PNG, or WebP photo.");
-        }
-        const inputImage = Buffer.from(body.image, "base64");
-        if (inputImage.length === 0 || inputImage.length > MAX_PROFILE_IMAGE_BYTES ||
-            inputImage.toString("base64") !== body.image) {
-            throw new HttpError(400, "Photo must be smaller than 4 MB.");
-        }
-        const isJpeg = inputImage[0] === 0xff && inputImage[1] === 0xd8 && inputImage[2] === 0xff;
-        const isPng = inputImage.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
-        const isWebp = inputImage.toString("ascii", 0, 4) === "RIFF" &&
-            inputImage.toString("ascii", 8, 12) === "WEBP";
-        if (!isJpeg && !isPng && !isWebp) {
-            throw new HttpError(400, "Only JPEG, PNG, or WebP photos are supported.");
-        }
-        let normalizedImage;
-        try {
-            normalizedImage = await sharp(inputImage, { limitInputPixels: 20_000_000 })
-                .rotate()
-                .resize({ width: 512, height: 512, fit: "inside", withoutEnlargement: true })
-                .jpeg({ quality: 85 })
-                .toBuffer();
-        } catch {
-            throw new HttpError(400, "This image could not be processed. Choose a valid JPEG, PNG, or WebP photo.");
-        }
+        const normalizedImage = await normalizeImage(body.image);
         await resultOf(db.from("users").update({
             avatar_data: normalizedImage.toString("base64"),
             avatar_mime: "image/jpeg",
@@ -333,6 +335,93 @@ async function handleApi(event, pathname, searchParams) {
         return json(200, { ok: true });
     }
 
+    if (pathname === "/api/worker-portfolio" && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "worker");
+        const body = await parseBody(event, Math.ceil(MAX_PROFILE_IMAGE_BYTES * 4 / 3) + 4096);
+        const caption = stringValue(body.caption).slice(0, 300);
+        const image = await normalizeImage(body.image);
+        const photos = await resultOf(db.from("worker_portfolio")
+            .select("slot").eq("worker_id", user.id));
+        const usedSlots = photos.map(photo => Number(photo.slot));
+        const slot = [1, 2].find(value => !usedSlots.includes(value));
+        if (!slot) throw new HttpError(409, "A worker profile can contain at most two work photos.");
+        let created;
+        try {
+            created = await resultOf(db.from("worker_portfolio").insert({
+                worker_id: user.id,
+                slot,
+                image_data: image.toString("base64"),
+                image_mime: "image/jpeg",
+                caption,
+                created_at: Date.now()
+            }).select("id").single());
+        } catch (error) {
+            if (error && error.code === "23505") {
+                throw new HttpError(409, "A worker profile can contain at most two work photos.");
+            }
+            throw error;
+        }
+        return json(201, { id: Number(created.id), caption });
+    }
+
+    if (pathname === "/api/worker-portfolio" && method === "GET") {
+        const user = await requireUser(event);
+        requireRole(user, "worker");
+        const photos = await resultOf(db.from("worker_portfolio")
+            .select("id,image_data,image_mime,caption,created_at")
+            .eq("worker_id", user.id)
+            .order("created_at", { ascending: false }));
+        return json(200, {
+            photos: photos.map(photo => ({
+                id: Number(photo.id),
+                imageData: photo.image_data,
+                mimeType: photo.image_mime,
+                caption: photo.caption,
+                createdAt: new Date(Number(photo.created_at)).toISOString()
+            }))
+        });
+    }
+
+    const portfolioMatch = pathname.match(/^\/api\/worker-portfolio\/(\d+)$/);
+    if (portfolioMatch && method === "DELETE") {
+        const user = await requireUser(event);
+        requireRole(user, "worker");
+        const removed = await resultOf(db.from("worker_portfolio")
+            .delete().eq("id", Number(portfolioMatch[1])).eq("worker_id", user.id).select("id"));
+        if (!removed.length) throw new HttpError(404, "Work photo not found.");
+        return json(200, { ok: true });
+    }
+
+    const portfolioCommentsMatch = pathname.match(/^\/api\/portfolio\/(\d+)\/comments$/);
+    if (portfolioCommentsMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "client");
+        const body = await parseBody(event);
+        const comment = validateText(body.comment, "Comment", 2, 500);
+        const photo = await resultOf(db.from("worker_portfolio")
+            .select("worker_id")
+            .eq("id", Number(portfolioCommentsMatch[1]))
+            .maybeSingle());
+        if (!photo) throw new HttpError(404, "Work photo not found.");
+        const profile = await resultOf(db.from("worker_profiles")
+            .select("user_id")
+            .eq("user_id", photo.worker_id)
+            .eq("application_status", "approved")
+            .maybeSingle());
+        if (!profile) throw new HttpError(404, "Work photo not found.");
+        const contact = await resultOf(db.from("contact_requests")
+            .select("id").eq("client_id", user.id).eq("worker_id", photo.worker_id).limit(1).maybeSingle());
+        if (!contact) throw new HttpError(403, "Contact the worker before commenting on their work.");
+        const created = await resultOf(db.from("portfolio_comments").insert({
+            portfolio_id: Number(portfolioCommentsMatch[1]),
+            author_id: user.id,
+            comment,
+            created_at: Date.now()
+        }).select("id").single());
+        return json(201, { id: Number(created.id), comment });
+    }
+
     if (pathname === "/api/session" && method === "GET") {
         await resultOf(db.from("sessions").delete().lte("expires_at", Date.now()));
         const user = await loadUser(event);
@@ -347,6 +436,11 @@ async function handleApi(event, pathname, searchParams) {
         const name = validateText(body.name, "Name", 2, 80);
         const phone = validatePhone(body.phone);
         const password = validateText(body.password, "Password", 8, 128);
+        const referralCode = stringValue(body.referralCode).toUpperCase();
+        const referral = referralCode
+            ? await resultOf(db.from("referral_codes").select("id").eq("code", referralCode).maybeSingle())
+            : null;
+        if (referralCode && !referral) throw new HttpError(400, "That referral link is no longer valid.");
         const profile = body.role === "worker" ? {
             skill: validateText(body.skill, "Skill", 2, 80),
             location: validateText(body.location, "Location", 2, 120),
@@ -372,6 +466,14 @@ async function handleApi(event, pathname, searchParams) {
         } catch (error) {
             duplicatePhone(error);
             throw error;
+        }
+        if (referral) {
+            await resultOf(db.from("referral_events").insert({
+                referral_id: referral.id,
+                event_type: "signup",
+                user_id: userId,
+                created_at: Date.now()
+            }));
         }
         const session = await createSession(userId);
         return json(201, { user: session.user }, { "Set-Cookie": session.cookie });
@@ -477,6 +579,146 @@ async function handleApi(event, pathname, searchParams) {
         return json(201, { id: submission.id, status: "new" });
     }
 
+    const referralVisitMatch = pathname.match(/^\/api\/referrals\/([A-Z0-9]{6,16})\/visit$/i);
+    if (referralVisitMatch && method === "POST") {
+        const code = referralVisitMatch[1].toUpperCase();
+        const referral = await resultOf(db.from("referral_codes")
+            .select("id").eq("code", code).maybeSingle());
+        if (!referral) throw new HttpError(404, "Referral link not found.");
+        await resultOf(db.from("referral_events").insert({
+            referral_id: referral.id,
+            event_type: "visit",
+            created_at: Date.now()
+        }));
+        return json(200, { ok: true });
+    }
+
+    const workerProfileMatch = pathname.match(/^\/api\/workers\/(\d+)$/);
+    if (workerProfileMatch && method === "GET") {
+        const workerId = Number(workerProfileMatch[1]);
+        const profile = await resultOf(db.from("worker_profiles")
+            .select("user_id,skill,location,description,price")
+            .eq("user_id", workerId).eq("application_status", "approved").maybeSingle());
+        if (!profile) throw new HttpError(404, "Worker profile not found.");
+        const [account, reviews, photos] = await Promise.all([
+            resultOf(db.from("users").select("id,name,has_avatar").eq("id", workerId).single()),
+            resultOf(db.from("worker_reviews")
+                .select("rating,feedback,created_at,reviewer_id")
+                .eq("worker_id", workerId).order("created_at", { ascending: false })),
+            resultOf(db.from("worker_portfolio")
+                .select("id,image_data,image_mime,caption,created_at")
+                .eq("worker_id", workerId).order("created_at", { ascending: false }))
+        ]);
+        const photoIds = photos.map(photo => photo.id);
+        const comments = photoIds.length
+            ? await resultOf(db.from("portfolio_comments")
+                .select("portfolio_id,author_id,comment,created_at")
+                .in("portfolio_id", photoIds).order("created_at"))
+            : [];
+        const reviewerIds = [...new Set(reviews.map(review => review.reviewer_id))];
+        const commentAuthorIds = [...new Set(comments.map(comment => comment.author_id))];
+        const [reviewers, commentAuthors] = await Promise.all([
+            reviewerIds.length
+                ? resultOf(db.from("users").select("id,name").in("id", reviewerIds))
+                : [],
+            commentAuthorIds.length
+                ? resultOf(db.from("users").select("id,name").in("id", commentAuthorIds))
+                : []
+        ]);
+        const reviewerNames = new Map(reviewers.map(item => [Number(item.id), item.name]));
+        const commentAuthorNames = new Map(commentAuthors.map(item => [Number(item.id), item.name]));
+        const averageRating = reviews.length
+            ? Number((reviews.reduce((sum, review) => sum + Number(review.rating), 0) / reviews.length).toFixed(1))
+            : null;
+        return json(200, {
+            worker: {
+                id: Number(workerId),
+                name: account.name,
+                skill: profile.skill,
+                location: profile.location,
+                description: profile.description,
+                price: profile.price,
+                avatarUrl: account.has_avatar ? `/api/users/${workerId}/avatar` : null,
+                averageRating,
+                reviewCount: reviews.length,
+                reviews: reviews.map(review => ({
+                    rating: Number(review.rating),
+                    feedback: review.feedback,
+                    reviewerName: reviewerNames.get(Number(review.reviewer_id)) || "Client",
+                    createdAt: new Date(Number(review.created_at)).toISOString()
+                })),
+                photos: photos.map(photo => ({
+                    id: Number(photo.id),
+                    imageData: photo.image_data,
+                    mimeType: photo.image_mime,
+                    caption: photo.caption,
+                    comments: comments.filter(comment => Number(comment.portfolio_id) === Number(photo.id))
+                        .map(comment => ({
+                            comment: comment.comment,
+                            authorName: commentAuthorNames.get(Number(comment.author_id)) || "Client",
+                            createdAt: new Date(Number(comment.created_at)).toISOString()
+                        }))
+                }))
+            }
+        });
+    }
+
+    if (pathname === "/api/admin/referrals" && method === "GET") {
+        const user = await requireUser(event);
+        requireAdminLevel(user, "owner");
+        const codes = await resultOf(db.from("referral_codes")
+            .select("id,code,promoter_name,promoter_phone,created_at")
+            .order("created_at", { ascending: false }));
+        const ids = codes.map(code => code.id);
+        const events = ids.length
+            ? await resultOf(db.from("referral_events")
+                .select("referral_id,event_type").in("referral_id", ids))
+            : [];
+        const metrics = new Map();
+        for (const item of events) {
+            const key = Number(item.referral_id);
+            const current = metrics.get(key) || { visits: 0, signups: 0 };
+            if (item.event_type === "visit") current.visits += 1;
+            if (item.event_type === "signup") current.signups += 1;
+            metrics.set(key, current);
+        }
+        return json(200, {
+            referrals: codes.map(code => ({
+                id: Number(code.id),
+                code: code.code,
+                promoterName: code.promoter_name,
+                promoterPhone: code.promoter_phone,
+                visits: metrics.get(Number(code.id))?.visits || 0,
+                signups: metrics.get(Number(code.id))?.signups || 0,
+                createdAt: new Date(Number(code.created_at)).toISOString(),
+                shareUrl: `/index.html?ref=${encodeURIComponent(code.code)}`
+            }))
+        });
+    }
+
+    if (pathname === "/api/admin/referrals" && method === "POST") {
+        const user = await requireUser(event);
+        requireAdminLevel(user, "owner");
+        const body = await parseBody(event);
+        const promoterName = validateText(body.promoterName, "Promoter name", 2, 80);
+        const promoterPhone = validatePhone(body.promoterPhone);
+        const code = crypto.randomBytes(6).toString("hex").toUpperCase();
+        const created = await resultOf(db.from("referral_codes").insert({
+            code,
+            promoter_name: promoterName,
+            promoter_phone: promoterPhone,
+            created_by: user.id,
+            created_at: Date.now()
+        }).select("id").single());
+        return json(201, {
+            id: Number(created.id),
+            code,
+            promoterName,
+            promoterPhone,
+            shareUrl: `/index.html?ref=${encodeURIComponent(code)}`
+        });
+    }
+
     if (pathname === "/api/workers" && method === "GET") {
         const skill = stringValue(searchParams.get("skill"));
         const location = stringValue(searchParams.get("location"));
@@ -490,9 +732,19 @@ async function handleApi(event, pathname, searchParams) {
         const users = ids.length
             ? await resultOf(db.from("users").select("id,name,has_avatar").in("id", ids))
             : [];
+        const ratings = ids.length
+            ? await resultOf(db.from("worker_reviews").select("worker_id,rating").in("worker_id", ids))
+            : [];
         const usersById = new Map(users.map(user => [Number(user.id), user]));
+        const ratingsByWorker = new Map();
+        for (const review of ratings) {
+            const values = ratingsByWorker.get(Number(review.worker_id)) || [];
+            values.push(Number(review.rating));
+            ratingsByWorker.set(Number(review.worker_id), values);
+        }
         const workers = profiles.map(profile => {
             const user = usersById.get(Number(profile.user_id));
+            const workerRatings = ratingsByWorker.get(Number(profile.user_id)) || [];
             return {
                 id: Number(profile.user_id),
                 name: user?.name,
@@ -500,7 +752,12 @@ async function handleApi(event, pathname, searchParams) {
                 location: profile.location,
                 description: profile.description,
                 price: profile.price,
-                avatarUrl: user?.has_avatar ? `/api/users/${profile.user_id}/avatar` : null
+                avatarUrl: user?.has_avatar ? `/api/users/${profile.user_id}/avatar` : null,
+                profileUrl: `/Pages/worker.html?id=${profile.user_id}`,
+                averageRating: workerRatings.length
+                    ? Number((workerRatings.reduce((sum, rating) => sum + rating, 0) / workerRatings.length).toFixed(1))
+                    : null,
+                reviewCount: workerRatings.length
             };
         }).sort((left, right) => left.name.localeCompare(right.name));
         return json(200, { workers });
@@ -779,20 +1036,32 @@ async function handleApi(event, pathname, searchParams) {
             .order("created_at", { ascending: false }));
         const contactIds = requests.map(item => isWorker ? item.client_id : item.worker_id);
         const profileIds = isWorker ? requests.map(item => item.worker_id) : contactIds;
-        const [contacts, profiles] = await Promise.all([
+        const requestIds = requests.map(item => item.id);
+        const [contacts, profiles, agreements] = await Promise.all([
             contactIds.length
                 ? resultOf(db.from("users").select("id,name,phone,has_avatar").in("id", contactIds))
                 : [],
             profileIds.length
                 ? resultOf(db.from("worker_profiles").select("user_id,skill,location").in("user_id", profileIds))
+                : [],
+            requestIds.length
+                ? resultOf(db.from("work_agreements")
+                    .select("id,request_id,amount_gmd,scope,status,client_payment_reference,worker_payment_confirmed_at,commission_gmd,fee_status,fee_wave_launch_url,dispute_reason")
+                    .in("request_id", requestIds))
                 : []
         ]);
+        const reviews = !isWorker && requestIds.length
+            ? await resultOf(db.from("worker_reviews").select("request_id").in("request_id", requestIds))
+            : [];
+        const reviewedRequestIds = new Set(reviews.map(item => Number(item.request_id)));
+        const agreementMap = new Map(agreements.map(item => [Number(item.request_id), item]));
         const contactMap = new Map(contacts.map(contact => [Number(contact.id), contact]));
         const profileMap = new Map(profiles.map(profile => [Number(profile.user_id), profile]));
         return json(200, {
             requests: requests.map(item => {
                 const contact = contactMap.get(Number(isWorker ? item.client_id : item.worker_id));
                 const profile = profileMap.get(Number(item.worker_id));
+                const agreement = agreementMap.get(Number(item.id));
                 return {
                     id: Number(item.id),
                     message: item.message,
@@ -800,14 +1069,632 @@ async function handleApi(event, pathname, searchParams) {
                     createdAt: new Date(Number(item.created_at)).toISOString(),
                     contactName: contact?.name,
                     contactPhone: isWorker ? contact?.phone : null,
+                    workerPaymentPhone: !isWorker && agreement &&
+                        ["agreed", "in_progress", "submitted"].includes(agreement.status)
+                        ? contact?.phone
+                        : null,
                     contactAvatarUrl: contact?.has_avatar
                         ? `/api/users/${contact.id}/avatar`
                         : null,
                     skill: profile?.skill,
-                    location: profile?.location
+                    location: profile?.location,
+                    hasReview: reviewedRequestIds.has(Number(item.id)),
+                    agreement: agreement ? {
+                        id: Number(agreement.id),
+                        amountGmd: Number(agreement.amount_gmd),
+                        scope: agreement.scope,
+                        status: agreement.status,
+                        clientPaymentReference: agreement.client_payment_reference,
+                        workerPaymentConfirmed: Boolean(agreement.worker_payment_confirmed_at),
+                        feeGmd: Number(agreement.commission_gmd),
+                        feeStatus: agreement.fee_status,
+                        feeCheckoutUrl: agreement.fee_wave_launch_url,
+                        disputeReason: agreement.dispute_reason
+                    } : null
                 };
             })
         });
+    }
+
+    const offerMatch = pathname.match(/^\/api\/requests\/(\d+)\/agreement$/);
+    if (offerMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "worker");
+        if (user.workerProfile.applicationStatus !== "approved") {
+            throw new HttpError(403, "Your worker application must be approved before proposing an agreement.");
+        }
+        const body = await parseBody(event);
+        const amountGmd = Number(body.amountGmd);
+        if (!Number.isSafeInteger(amountGmd) || amountGmd < 1 || amountGmd > 10_000_000) {
+            throw new HttpError(400, "Enter an amount between D1 and D10,000,000.");
+        }
+        const scope = validateText(body.scope, "Job details", 5, 2000);
+        const job = await resultOf(db.from("contact_requests")
+            .select("id,client_id")
+            .eq("id", Number(offerMatch[1]))
+            .eq("worker_id", user.id)
+            .eq("status", "accepted")
+            .maybeSingle());
+        if (!job) throw new HttpError(404, "Accept the client request before proposing an agreement.");
+        const existing = await resultOf(db.from("work_agreements")
+            .select("id,status").eq("request_id", job.id).maybeSingle());
+        if (existing && existing.status !== "proposed") {
+            throw new HttpError(409, "This request already has an agreed or active job.");
+        }
+        const now = Date.now();
+        if (existing) {
+            const updated = await resultOf(db.from("work_agreements")
+                .update({ amount_gmd: amountGmd, scope, updated_at: now })
+                .eq("id", existing.id).eq("status", "proposed").select("id"));
+            if (!updated.length) throw new HttpError(409, "This request already has an agreed or active job.");
+            return json(200, { agreementId: Number(existing.id), status: "proposed" });
+        }
+        const created = await resultOf(db.from("work_agreements").insert({
+            request_id: job.id,
+            client_id: job.client_id,
+            worker_id: user.id,
+            amount_gmd: amountGmd,
+            scope,
+            status: "proposed",
+            created_at: now,
+            updated_at: now
+        }).select("id").single());
+        return json(201, { agreementId: Number(created.id), status: "proposed" });
+    }
+
+    const agreementAcceptMatch = pathname.match(/^\/api\/agreements\/(\d+)\/accept$/);
+    if (agreementAcceptMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "client");
+        const updated = await resultOf(db.from("work_agreements")
+            .update({ status: "agreed", updated_at: Date.now() })
+            .eq("id", Number(agreementAcceptMatch[1]))
+            .eq("client_id", user.id)
+            .eq("status", "proposed")
+            .select("id"));
+        if (!updated.length) throw new HttpError(404, "Agreement not found or no longer available.");
+        return json(200, { agreementId: Number(agreementAcceptMatch[1]), status: "agreed" });
+    }
+
+    const paymentSentMatch = pathname.match(/^\/api\/agreements\/(\d+)\/payment-sent$/);
+    if (paymentSentMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "client");
+        const body = await parseBody(event);
+        const reference = validateText(body.paymentReference, "Worker payment reference", 4, 120);
+        const updated = await resultOf(db.from("work_agreements")
+            .update({ client_payment_reference: reference, updated_at: Date.now() })
+            .eq("id", Number(paymentSentMatch[1]))
+            .eq("client_id", user.id)
+            .eq("status", "submitted")
+            .eq("client_payment_reference", "")
+            .select("id"));
+        if (!updated.length) throw new HttpError(409, "Payment details cannot be changed for this agreement.");
+        return json(200, { status: "payment-reported" });
+    }
+
+    const paymentReceivedMatch = pathname.match(/^\/api\/agreements\/(\d+)\/payment-received$/);
+    if (paymentReceivedMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "worker");
+        const updated = await resultOf(db.from("work_agreements")
+            .update({ worker_payment_confirmed_at: Date.now(), updated_at: Date.now() })
+            .eq("id", Number(paymentReceivedMatch[1]))
+            .eq("worker_id", user.id)
+            .eq("status", "submitted")
+            .neq("client_payment_reference", "")
+            .is("worker_payment_confirmed_at", null)
+            .select("id"));
+        if (!updated.length) throw new HttpError(409, "There is no unconfirmed direct payment for this job.");
+        return json(200, { status: "payment-confirmed" });
+    }
+
+    const feeCheckoutMatch = pathname.match(/^\/api\/agreements\/(\d+)\/fee-checkout$/);
+    if (feeCheckoutMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "client");
+        const agreement = await resultOf(db.from("work_agreements")
+            .select("id,commission_gmd,status,fee_status,fee_wave_checkout_id,fee_wave_launch_url")
+            .eq("id", Number(feeCheckoutMatch[1]))
+            .eq("client_id", user.id)
+            .maybeSingle());
+        if (!agreement) throw new HttpError(404, "Agreement not found.");
+        if (agreement.status !== "released" || agreement.fee_status !== "due") {
+            throw new HttpError(409, "The GamSkills service fee is not due for this job.");
+        }
+        if (agreement.fee_wave_checkout_id && agreement.fee_wave_launch_url) {
+            return json(200, { checkoutUrl: agreement.fee_wave_launch_url });
+        }
+        if (agreement.fee_wave_checkout_id === "pending") {
+            throw new HttpError(409, "This fee checkout is being verified. Contact support before retrying.");
+        }
+        const apiKey = process.env.WAVE_API_KEY;
+        if (!apiKey) throw new HttpError(503, "GamSkills fee checkout is not configured. The owner must add WAVE_API_KEY in deployment secrets.");
+        if (!/^[A-Z]{3}$/.test(WAVE_CURRENCY)) throw new HttpError(500, "WAVE_CURRENCY must be a three-letter ISO code.");
+        const headers = Object.fromEntries(
+            Object.entries(event.headers || {}).map(([key, value]) => [key.toLowerCase(), value])
+        );
+        const publicUrl = process.env.PUBLIC_SITE_URL ||
+            `${headers["x-forwarded-proto"] || "https"}://${headers["x-forwarded-host"] || headers.host || ""}`;
+        let origin;
+        try {
+            const configuredUrl = new URL(publicUrl);
+            if (!["http:", "https:"].includes(configuredUrl.protocol)) throw new Error("Invalid protocol.");
+            origin = configuredUrl.origin;
+        } catch {
+            throw new HttpError(500, "Set PUBLIC_SITE_URL to the public GamSkills website URL.");
+        }
+        const locked = await resultOf(db.from("work_agreements")
+            .update({ fee_wave_checkout_id: "pending", updated_at: Date.now() })
+            .eq("id", agreement.id)
+            .eq("status", "released")
+            .eq("fee_status", "due")
+            .is("fee_wave_checkout_id", null)
+            .select("id"));
+        if (!locked.length) throw new HttpError(409, "This fee checkout has already changed.");
+        let checkout;
+        try {
+            checkout = await createCheckoutSession(apiKey, {
+                amount: agreement.commission_gmd,
+                currency: WAVE_CURRENCY,
+                clientReference: `gamskills-fee-${agreement.id}`,
+                successUrl: `${origin}/Pages/inbox.html?agreement=${agreement.id}`,
+                errorUrl: `${origin}/Pages/inbox.html?agreement=${agreement.id}&payment=failed`
+            });
+        } catch (error) {
+            if (error instanceof WaveApiError) {
+                await resultOf(db.from("work_agreements")
+                    .update({ fee_wave_checkout_id: null, updated_at: Date.now() })
+                    .eq("id", agreement.id).eq("fee_wave_checkout_id", "pending"));
+                throw new HttpError(502, error.message);
+            }
+            throw error;
+        }
+        const updated = await resultOf(db.from("work_agreements")
+            .update({
+                fee_wave_checkout_id: checkout.id,
+                fee_wave_launch_url: checkout.launchUrl,
+                updated_at: Date.now()
+            })
+            .eq("id", agreement.id)
+            .eq("fee_wave_checkout_id", "pending")
+            .select("id"));
+        if (!updated.length) throw new HttpError(409, "This fee checkout has already changed.");
+        return json(200, { checkoutUrl: checkout.launchUrl });
+    }
+
+    const agreementMatch = pathname.match(/^\/api\/agreements\/(\d+)$/);
+    if (agreementMatch && method === "GET") {
+        const user = await requireUser(event);
+        const agreement = await resultOf(db.from("work_agreements")
+            .select("*").eq("id", Number(agreementMatch[1])).maybeSingle());
+        if (!agreement || (user.role !== "admin" &&
+            user.id !== Number(agreement.client_id) && user.id !== Number(agreement.worker_id))) {
+            throw new HttpError(404, "Agreement not found.");
+        }
+        let feePaymentStatus = agreement.fee_status === "paid" ? "succeeded" : null;
+        if (agreement.fee_status === "due" &&
+            agreement.fee_wave_checkout_id &&
+            agreement.fee_wave_checkout_id !== "pending" &&
+            process.env.WAVE_API_KEY) {
+            let checkout;
+            try {
+                checkout = await getCheckoutSession(
+                    process.env.WAVE_API_KEY, agreement.fee_wave_checkout_id);
+            } catch (error) {
+                if (error instanceof WaveApiError) throw new HttpError(502, error.message);
+                throw error;
+            }
+            if (checkout.client_reference !== `gamskills-fee-${agreement.id}` ||
+                String(checkout.amount) !== String(agreement.commission_gmd) ||
+                checkout.currency !== WAVE_CURRENCY) {
+                throw new HttpError(502, "Wave payment details do not match the GamSkills fee.");
+            }
+            feePaymentStatus = checkout.payment_status;
+            if (checkout.checkout_status === "complete" && checkout.payment_status === "succeeded") {
+                const updated = await resultOf(db.from("work_agreements")
+                    .update({
+                        fee_status: "paid",
+                        fee_paid_at: Date.now(),
+                        updated_at: Date.now()
+                    })
+                    .eq("id", agreement.id).eq("status", "released")
+                    .eq("fee_status", "due").select("id"));
+                if (updated.length) agreement.fee_status = "paid";
+            }
+        }
+        let workerPaymentPhone = null;
+        if (user.role === "client" &&
+            ["agreed", "in_progress", "submitted"].includes(agreement.status)) {
+            const worker = await resultOf(db.from("users")
+                .select("phone").eq("id", Number(agreement.worker_id)).maybeSingle());
+            workerPaymentPhone = worker?.phone || null;
+        }
+        const evidence = await resultOf(db.from("work_evidence")
+            .select("id,kind,image_mime,caption,created_at")
+            .eq("agreement_id", agreement.id).order("kind"));
+        return json(200, {
+            agreement: {
+                id: Number(agreement.id),
+                requestId: Number(agreement.request_id),
+                amountGmd: Number(agreement.amount_gmd),
+                scope: agreement.scope,
+                status: agreement.status,
+                disputeReason: agreement.dispute_reason,
+                workerPaymentPhone,
+                clientPaymentReference: agreement.client_payment_reference,
+                workerPaymentConfirmed: Boolean(agreement.worker_payment_confirmed_at),
+                commissionGmd: Number(agreement.commission_gmd),
+                feeStatus: agreement.fee_status,
+                feeCheckoutUrl: agreement.fee_wave_launch_url,
+                feePaymentStatus,
+                evidence: evidence.map(item => ({
+                    id: Number(item.id),
+                    kind: item.kind,
+                    mimeType: item.image_mime,
+                    caption: item.caption,
+                    imageUrl: `/api/agreements/${agreement.id}/evidence/${item.id}`,
+                    createdAt: new Date(Number(item.created_at)).toISOString()
+                }))
+            }
+        });
+    }
+
+    const agreementStartMatch = pathname.match(/^\/api\/agreements\/(\d+)\/start$/);
+    if (agreementStartMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "worker");
+        const updated = await resultOf(db.from("work_agreements")
+            .update({ status: "in_progress", updated_at: Date.now() })
+            .eq("id", Number(agreementStartMatch[1]))
+            .eq("worker_id", user.id)
+            .eq("status", "agreed")
+            .select("id"));
+        if (!updated.length) throw new HttpError(409, "The client must agree to the job price before work starts.");
+        return json(200, { status: "in_progress" });
+    }
+
+    const evidenceImageMatch = pathname.match(/^\/api\/agreements\/(\d+)\/evidence\/(\d+)$/);
+    if (evidenceImageMatch && method === "GET") {
+        const user = await requireUser(event);
+        const item = await resultOf(db.from("work_evidence")
+            .select("image_data,image_mime,agreement_id")
+            .eq("id", Number(evidenceImageMatch[2]))
+            .eq("agreement_id", Number(evidenceImageMatch[1]))
+            .maybeSingle());
+        if (!item) throw new HttpError(404, "Work photo not found.");
+        const agreement = await resultOf(db.from("work_agreements")
+            .select("client_id,worker_id").eq("id", item.agreement_id).maybeSingle());
+        if (!agreement || (user.role !== "admin" &&
+            user.id !== Number(agreement.client_id) && user.id !== Number(agreement.worker_id))) {
+            throw new HttpError(404, "Work photo not found.");
+        }
+        return {
+            statusCode: 200,
+            headers: {
+                "Content-Type": item.image_mime,
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff"
+            },
+            body: Buffer.from(item.image_data, "base64").toString("base64"),
+            isBase64Encoded: true
+        };
+    }
+
+    const evidenceMatch = pathname.match(/^\/api\/agreements\/(\d+)\/evidence$/);
+    if (evidenceMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "worker");
+        const agreement = await resultOf(db.from("work_agreements")
+            .select("id,status").eq("id", Number(evidenceMatch[1])).eq("worker_id", user.id).maybeSingle());
+        if (!agreement) throw new HttpError(404, "Agreement not found.");
+        const body = await parseBody(event, Math.ceil(MAX_PROFILE_IMAGE_BYTES * 4 / 3) + 4096);
+        if (body.kind !== "before" && body.kind !== "after") {
+            throw new HttpError(400, "Choose a before-work or after-work photo.");
+        }
+        if (body.kind === "before" && agreement.status !== "in_progress") {
+            throw new HttpError(409, "Start the agreed job before uploading the before-work photo.");
+        }
+        if (body.kind === "after" && agreement.status !== "in_progress") {
+            throw new HttpError(409, "Start the agreed job before submitting after-work photos.");
+        }
+        if (body.kind === "after") {
+            const beforePhoto = await resultOf(db.from("work_evidence")
+                .select("id").eq("agreement_id", agreement.id).eq("kind", "before").maybeSingle());
+            if (!beforePhoto) throw new HttpError(409, "Upload the before-work photo before the after-work photo.");
+        }
+        const image = await normalizeImage(body.image);
+        const now = Date.now();
+        const saved = await resultOf(db.from("work_evidence").upsert({
+            agreement_id: agreement.id,
+            worker_id: user.id,
+            kind: body.kind,
+            image_data: image.toString("base64"),
+            image_mime: "image/jpeg",
+            caption: stringValue(body.caption).slice(0, 300),
+            created_at: now
+        }, { onConflict: "agreement_id,kind" }).select("id").single());
+        if (body.kind === "after") {
+            await resultOf(db.from("work_agreements").update({
+                status: "submitted", updated_at: now
+            }).eq("id", agreement.id).eq("status", "in_progress"));
+        }
+        return json(201, { kind: body.kind, id: Number(saved.id) });
+    }
+
+    const agreementApproveMatch = pathname.match(/^\/api\/agreements\/(\d+)\/approve$/);
+    if (agreementApproveMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "client");
+        const agreement = await resultOf(db.from("work_agreements")
+            .select("id,client_payment_reference,worker_payment_confirmed_at")
+            .eq("id", Number(agreementApproveMatch[1]))
+            .eq("client_id", user.id).eq("status", "submitted").maybeSingle());
+        if (!agreement) throw new HttpError(409, "The completed job and after-work photo must be submitted before approval.");
+        if (!agreement.client_payment_reference || !agreement.worker_payment_confirmed_at) {
+            throw new HttpError(409, "Wait for the worker to confirm they received your direct payment.");
+        }
+        const completion = await releaseAgreement(db, Number(agreement.id), "submitted");
+        return json(200, { status: "released", ...completion });
+    }
+
+    const agreementDisputeMatch = pathname.match(/^\/api\/agreements\/(\d+)\/dispute$/);
+    if (agreementDisputeMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "client");
+        const body = await parseBody(event);
+        const reason = validateText(body.reason, "Issue description", 5, 1000);
+        const updated = await resultOf(db.from("work_agreements")
+            .update({ status: "disputed", dispute_reason: reason, updated_at: Date.now() })
+            .eq("id", Number(agreementDisputeMatch[1]))
+            .eq("client_id", user.id)
+            .in("status", ["in_progress", "submitted"])
+            .select("id"));
+        if (!updated.length) throw new HttpError(409, "This agreement is not available for a dispute.");
+        return json(200, { status: "disputed" });
+    }
+
+    if (pathname === "/api/admin/agreements" && method === "GET") {
+        const user = await requireUser(event);
+        requireRole(user, "admin");
+        const agreements = await resultOf(db.from("work_agreements")
+            .select("id,request_id,client_id,worker_id,amount_gmd,status,dispute_reason,client_payment_reference,worker_payment_confirmed_at,commission_gmd,fee_status,fee_wave_checkout_id,created_at,updated_at")
+            .order("updated_at", { ascending: false }));
+        const accountIds = [...new Set(agreements.flatMap(item => [item.client_id, item.worker_id]))];
+        const accounts = accountIds.length
+            ? await resultOf(db.from("users").select("id,name").in("id", accountIds))
+            : [];
+        const names = new Map(accounts.map(account => [Number(account.id), account.name]));
+        return json(200, {
+            agreements: agreements.map(item => ({
+                id: Number(item.id),
+                requestId: Number(item.request_id),
+                clientName: names.get(Number(item.client_id)),
+                workerName: names.get(Number(item.worker_id)),
+                amountGmd: Number(item.amount_gmd),
+                status: item.status,
+                disputeReason: item.dispute_reason,
+                clientPaymentReference: item.client_payment_reference,
+                workerPaymentConfirmed: Boolean(item.worker_payment_confirmed_at),
+                feeGmd: Number(item.commission_gmd),
+                feeStatus: item.fee_status,
+                feeCheckoutPending: item.fee_wave_checkout_id === "pending",
+                createdAt: new Date(Number(item.created_at)).toISOString()
+            }))
+        });
+    }
+
+    const adminAgreementMatch = pathname.match(/^\/api\/admin\/agreements\/(\d+)$/);
+    if (adminAgreementMatch && method === "PATCH") {
+        const user = await requireUser(event);
+        requireRole(user, "admin");
+        const body = await parseBody(event);
+        const agreementId = Number(adminAgreementMatch[1]);
+        if (body.resolution === "retry-fee-checkout") {
+            requireAdminLevel(user, "owner");
+            const reset = await resultOf(db.from("work_agreements")
+                .update({
+                    fee_wave_checkout_id: null,
+                    fee_wave_launch_url: null,
+                    updated_at: Date.now()
+                })
+                .eq("id", agreementId).eq("status", "released")
+                .eq("fee_status", "due").eq("fee_wave_checkout_id", "pending")
+                .select("id"));
+            if (!reset.length) throw new HttpError(409, "This fee checkout is not available for retry.");
+            return json(200, { feeStatus: "due" });
+        }
+        if (body.resolution === "release") {
+            const payout = await releaseAgreement(db, agreementId, "disputed");
+            return json(200, { status: "released", ...payout });
+        }
+        if (body.resolution === "waive-fee") {
+            const updated = await resultOf(db.from("work_agreements")
+                .update({
+                    status: "refunded",
+                    commission_gmd: 0,
+                    worker_credit_gmd: 0,
+                    fee_status: "waived",
+                    updated_at: Date.now()
+                })
+                .eq("id", agreementId).eq("status", "disputed").select("id,request_id"));
+            if (!updated.length) throw new HttpError(409, "This disputed agreement is no longer available.");
+            await resultOf(db.from("contact_requests").update({ status: "closed" })
+                .eq("id", Number(updated[0].request_id)));
+            return json(200, { status: "refunded", feeStatus: "waived" });
+        }
+        throw new HttpError(400, "Choose a complete-job fee or waive-fee resolution.");
+    }
+
+    const messageAudioMatch = pathname.match(/^\/api\/messages\/(\d+)\/audio$/);
+    if (messageAudioMatch && method === "GET") {
+        const user = await requireUser(event);
+        const audio = await resultOf(db.from("request_messages")
+            .select("audio_data,audio_mime,request_id")
+            .eq("id", Number(messageAudioMatch[1])).maybeSingle());
+        if (!audio || !audio.audio_data) throw new HttpError(404, "Voice note not found.");
+        const conversation = await resultOf(db.from("contact_requests")
+            .select("client_id,worker_id").eq("id", audio.request_id).maybeSingle());
+        if (!conversation || (user.role !== "admin" &&
+            user.id !== Number(conversation.client_id) && user.id !== Number(conversation.worker_id))) {
+            throw new HttpError(404, "Voice note not found.");
+        }
+        return {
+            statusCode: 200,
+            headers: {
+                "Content-Type": audio.audio_mime,
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff"
+            },
+            body: Buffer.from(audio.audio_data, "base64").toString("base64"),
+            isBase64Encoded: true
+        };
+    }
+
+    const requestMessagesMatch = pathname.match(/^\/api\/requests\/(\d+)\/messages$/);
+    if (requestMessagesMatch && (method === "GET" || method === "POST")) {
+        const user = await requireUser(event);
+        if (user.role !== "worker" && user.role !== "client") {
+            throw new HttpError(403, "Only clients and workers can use this conversation.");
+        }
+        const requestId = Number(requestMessagesMatch[1]);
+        const conversation = await resultOf(db.from("contact_requests")
+            .select("id,client_id,worker_id")
+            .eq("id", requestId)
+            .or(`client_id.eq.${user.id},worker_id.eq.${user.id}`)
+            .maybeSingle());
+        if (!conversation) throw new HttpError(404, "Conversation not found.");
+
+        if (method === "GET") {
+            const rows = await resultOf(db.from("request_messages")
+                .select("id,sender_id,message,audio_mime,created_at")
+                .eq("request_id", requestId)
+                .order("created_at", { ascending: true })
+                .order("id", { ascending: true })
+                .limit(500));
+            const senderIds = [...new Set(rows.map(row => row.sender_id))];
+            const users = senderIds.length
+                ? await resultOf(db.from("users").select("id,name").in("id", senderIds))
+                : [];
+            const senderNames = new Map(users.map(account => [Number(account.id), account.name]));
+            return json(200, {
+                messages: rows.map(row => ({
+                    id: Number(row.id),
+                    senderId: Number(row.sender_id),
+                    senderName: senderNames.get(Number(row.sender_id)),
+                    message: row.message,
+                    audioMime: row.audio_mime,
+                    audioUrl: row.audio_mime ? `/api/messages/${row.id}/audio` : null,
+                    createdAt: new Date(Number(row.created_at)).toISOString()
+                }))
+            });
+        }
+
+        const body = await parseBody(event, Math.ceil(MAX_VOICE_NOTE_BYTES * 4 / 3) + 8192);
+        const message = stringValue(body.message);
+        const audioData = typeof body.audioData === "string" ? body.audioData : "";
+        let audioMime = "";
+        if (audioData) {
+            audioMime = stringValue(body.audioMime).toLowerCase();
+            if (!["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav", "audio/aac"].includes(audioMime) ||
+                !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(audioData)) {
+                throw new HttpError(400, "Choose a valid voice note.");
+            }
+            const audio = Buffer.from(audioData, "base64");
+            if (!audio.length || audio.length > MAX_VOICE_NOTE_BYTES || audio.toString("base64") !== audioData) {
+                throw new HttpError(400, "Voice notes must be smaller than 1.5 MB.");
+            }
+        }
+        if (message.length > 2000 || (!message && !audioData) || (message && audioData)) {
+            throw new HttpError(400, "Send a text message or one voice note (up to 2,000 characters).");
+        }
+        const created = await resultOf(db.from("request_messages").insert({
+            request_id: requestId,
+            sender_id: user.id,
+            message,
+            audio_data: audioData || null,
+            audio_mime: audioMime || null,
+            created_at: Date.now()
+        }).select("id").single());
+        return json(201, { id: Number(created.id) });
+    }
+
+    if (pathname === "/api/admin/conversations" && method === "GET") {
+        const user = await requireUser(event);
+        requireRole(user, "admin");
+        const rows = await resultOf(db.from("request_messages")
+            .select("id,request_id,sender_id,message,audio_mime,created_at")
+            .order("created_at", { ascending: false }).limit(1000));
+        const requestIds = [...new Set(rows.map(row => row.request_id))];
+        const requestsById = new Map();
+        if (requestIds.length) {
+            const requests = await resultOf(db.from("contact_requests")
+                .select("id,client_id,worker_id,status").in("id", requestIds));
+            for (const request of requests) requestsById.set(Number(request.id), request);
+        }
+        const userIds = [...new Set(rows.flatMap(row => {
+            const request = requestsById.get(Number(row.request_id));
+            return [row.sender_id, request?.client_id, request?.worker_id].filter(Boolean);
+        }))];
+        const accounts = userIds.length
+            ? await resultOf(db.from("users").select("id,name").in("id", userIds))
+            : [];
+        const accountNames = new Map(accounts.map(account => [Number(account.id), account.name]));
+        return json(200, {
+            messages: rows.map(row => {
+                const conversation = requestsById.get(Number(row.request_id));
+                return {
+                    id: Number(row.id),
+                    requestId: Number(row.request_id),
+                    senderId: Number(row.sender_id),
+                    senderName: accountNames.get(Number(row.sender_id)),
+                    clientName: accountNames.get(Number(conversation?.client_id)),
+                    workerName: accountNames.get(Number(conversation?.worker_id)),
+                    requestStatus: conversation?.status,
+                    message: row.message,
+                    audioMime: row.audio_mime,
+                    audioUrl: row.audio_mime ? `/api/messages/${row.id}/audio` : null,
+                    createdAt: new Date(Number(row.created_at)).toISOString()
+                };
+            })
+        });
+    }
+
+    const reviewMatch = pathname.match(/^\/api\/requests\/(\d+)\/review$/);
+    if (reviewMatch && method === "POST") {
+        const user = await requireUser(event);
+        requireRole(user, "client");
+        const body = await parseBody(event);
+        const rating = Number(body.rating);
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+            throw new HttpError(400, "Choose a rating from 1 to 5.");
+        }
+        const feedback = validateText(body.feedback, "Feedback", 2, 500);
+        const job = await resultOf(db.from("contact_requests")
+            .select("id,worker_id,status")
+            .eq("id", Number(reviewMatch[1]))
+            .eq("client_id", user.id)
+            .maybeSingle());
+        if (!job) throw new HttpError(404, "Request not found.");
+        if (job.status !== "closed") {
+            throw new HttpError(409, "You can rate the worker after the request is complete.");
+        }
+        try {
+            await resultOf(db.from("worker_reviews").insert({
+                request_id: Number(reviewMatch[1]),
+                reviewer_id: user.id,
+                worker_id: job.worker_id,
+                rating,
+                feedback,
+                created_at: Date.now()
+            }));
+        } catch (error) {
+            if (error && error.code === "23505") {
+                throw new HttpError(409, "You have already rated this worker for this request.");
+            }
+            throw error;
+        }
+        return json(201, { ok: true });
     }
 
     const requestMatch = pathname.match(/^\/api\/requests\/(\d+)$/);
@@ -820,6 +1707,13 @@ async function handleApi(event, pathname, searchParams) {
         const body = await parseBody(event);
         if (body.status !== "accepted" && body.status !== "closed") {
             throw new HttpError(400, "Status must be accepted or closed.");
+        }
+        if (body.status === "closed") {
+            const agreement = await resultOf(db.from("work_agreements")
+                .select("status").eq("request_id", Number(requestMatch[1])).maybeSingle());
+            if (agreement && agreement.status !== "released" && agreement.status !== "refunded") {
+                throw new HttpError(409, "Resolve the active job agreement before closing this request.");
+            }
         }
         const updated = await resultOf(db.from("contact_requests")
             .update({ status: body.status })

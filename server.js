@@ -6,7 +6,8 @@ const http = require("node:http");
 const path = require("node:path");
 const { promisify } = require("node:util");
 const { DatabaseSync } = require("node:sqlite");
-const sharp = require("sharp");
+const { InvalidImageError, normalizeImage } = require("./api/media");
+const { WaveApiError, createCheckoutSession, getCheckoutSession } = require("./api/wave");
 
 const scrypt = promisify(crypto.scrypt);
 const ROOT = __dirname;
@@ -19,6 +20,8 @@ const MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
     ".mp4": "video/mp4",
+    ".png": "image/png",
+    ".webmanifest": "application/manifest+json",
     ".webp": "image/webp"
 };
 
@@ -126,6 +129,10 @@ function readCookie(request, name) {
 
 function createAppServer(options = {}) {
     const databasePath = options.databasePath || process.env.DATABASE_PATH || path.join(ROOT, "data", "gamskills.sqlite");
+    const waveFetch = options.waveFetch || globalThis.fetch;
+    const waveApiKey = options.waveApiKey || process.env.WAVE_API_KEY || "";
+    const waveCurrency = options.waveCurrency || process.env.WAVE_CURRENCY || "GMD";
+    const publicSiteUrl = options.publicSiteUrl || process.env.PUBLIC_SITE_URL || "";
     if (databasePath !== ":memory:") {
         fs.mkdirSync(path.dirname(databasePath), { recursive: true });
     }
@@ -174,6 +181,93 @@ function createAppServer(options = {}) {
                 CHECK (status IN ('new', 'accepted', 'closed')),
             created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS request_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER NOT NULL REFERENCES contact_requests(id) ON DELETE CASCADE,
+            sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            message TEXT NOT NULL DEFAULT '',
+            audio_data TEXT,
+            audio_mime TEXT,
+            created_at INTEGER NOT NULL,
+            CHECK (message != '' OR audio_data IS NOT NULL)
+        );
+        CREATE TABLE IF NOT EXISTS worker_portfolio (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            worker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            slot INTEGER NOT NULL CHECK (slot IN (1, 2)),
+            image_data BLOB NOT NULL,
+            image_mime TEXT NOT NULL,
+            caption TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            UNIQUE (worker_id, slot)
+        );
+        CREATE TABLE IF NOT EXISTS portfolio_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            portfolio_id INTEGER NOT NULL REFERENCES worker_portfolio(id) ON DELETE CASCADE,
+            author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            comment TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS worker_reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER NOT NULL UNIQUE REFERENCES contact_requests(id) ON DELETE CASCADE,
+            reviewer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            worker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+            feedback TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS work_agreements (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER NOT NULL UNIQUE REFERENCES contact_requests(id) ON DELETE CASCADE,
+            client_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            worker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            amount_gmd INTEGER NOT NULL CHECK (amount_gmd > 0),
+            scope TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'proposed'
+                CHECK (status IN ('proposed', 'agreed', 'funding', 'funded', 'in_progress',
+                    'submitted', 'disputed', 'released', 'refunded')),
+            dispute_reason TEXT NOT NULL DEFAULT '',
+            payment_reference TEXT NOT NULL DEFAULT '',
+            wave_checkout_id TEXT,
+            wave_launch_url TEXT,
+            client_payment_reference TEXT NOT NULL DEFAULT '',
+            worker_payment_confirmed_at INTEGER,
+            fee_status TEXT NOT NULL DEFAULT 'not_due',
+            fee_wave_checkout_id TEXT,
+            fee_wave_launch_url TEXT,
+            fee_paid_at INTEGER,
+            commission_gmd INTEGER NOT NULL DEFAULT 0,
+            worker_credit_gmd INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS work_evidence (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            agreement_id INTEGER NOT NULL REFERENCES work_agreements(id) ON DELETE CASCADE,
+            worker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK (kind IN ('before', 'after')),
+            image_data TEXT NOT NULL,
+            image_mime TEXT NOT NULL,
+            caption TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            UNIQUE (agreement_id, kind)
+        );
+        CREATE TABLE IF NOT EXISTS referral_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL UNIQUE,
+            promoter_name TEXT NOT NULL,
+            promoter_phone TEXT NOT NULL,
+            created_by INTEGER NOT NULL REFERENCES admins(user_id) ON DELETE CASCADE,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS referral_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            referral_id INTEGER NOT NULL REFERENCES referral_codes(id) ON DELETE CASCADE,
+            event_type TEXT NOT NULL CHECK (event_type IN ('visit', 'signup')),
+            user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS customer_care_submissions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
@@ -201,6 +295,12 @@ function createAppServer(options = {}) {
         CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions(expires_at);
         CREATE INDEX IF NOT EXISTS requests_client_idx ON contact_requests(client_id, created_at);
         CREATE INDEX IF NOT EXISTS requests_worker_idx ON contact_requests(worker_id, created_at);
+        CREATE INDEX IF NOT EXISTS messages_request_idx ON request_messages(request_id, created_at);
+        CREATE INDEX IF NOT EXISTS portfolio_worker_idx ON worker_portfolio(worker_id, created_at);
+        CREATE INDEX IF NOT EXISTS portfolio_comments_idx ON portfolio_comments(portfolio_id, created_at);
+        CREATE INDEX IF NOT EXISTS reviews_worker_idx ON worker_reviews(worker_id, created_at);
+        CREATE INDEX IF NOT EXISTS agreements_worker_idx ON work_agreements(worker_id, status);
+        CREATE INDEX IF NOT EXISTS referral_events_idx ON referral_events(referral_id, event_type);
         CREATE INDEX IF NOT EXISTS customer_care_status_idx
             ON customer_care_submissions(status, created_at);
         CREATE INDEX IF NOT EXISTS password_resets_expiry_idx ON password_resets(expires_at);
@@ -229,6 +329,26 @@ function createAppServer(options = {}) {
             ADD COLUMN admin_level TEXT NOT NULL DEFAULT 'owner'
                 CHECK (admin_level IN ('owner', 'moderator'))
         `);
+    }
+    const agreementColumns = new Set(database.prepare("PRAGMA table_info(work_agreements)").all()
+        .map(column => column.name));
+    if (!agreementColumns.has("client_payment_reference")) {
+        database.exec("ALTER TABLE work_agreements ADD COLUMN client_payment_reference TEXT NOT NULL DEFAULT ''");
+    }
+    if (!agreementColumns.has("worker_payment_confirmed_at")) {
+        database.exec("ALTER TABLE work_agreements ADD COLUMN worker_payment_confirmed_at INTEGER");
+    }
+    if (!agreementColumns.has("fee_status")) {
+        database.exec("ALTER TABLE work_agreements ADD COLUMN fee_status TEXT NOT NULL DEFAULT 'not_due'");
+    }
+    if (!agreementColumns.has("fee_wave_checkout_id")) {
+        database.exec("ALTER TABLE work_agreements ADD COLUMN fee_wave_checkout_id TEXT");
+    }
+    if (!agreementColumns.has("fee_wave_launch_url")) {
+        database.exec("ALTER TABLE work_agreements ADD COLUMN fee_wave_launch_url TEXT");
+    }
+    if (!agreementColumns.has("fee_paid_at")) {
+        database.exec("ALTER TABLE work_agreements ADD COLUMN fee_paid_at INTEGER");
     }
 
     function loadUser(request) {
@@ -305,6 +425,38 @@ function createAppServer(options = {}) {
         `).get(userId);
     }
 
+    function releaseAgreement(agreementId, expectedStatus) {
+        const agreement = database.prepare(`
+            SELECT request_id, amount_gmd, client_payment_reference, worker_payment_confirmed_at
+            FROM work_agreements WHERE id = ? AND status = ?
+        `).get(agreementId, expectedStatus);
+        if (!agreement) throw new HttpError(409, "This agreement can no longer be completed.");
+        if (!agreement.client_payment_reference || !agreement.worker_payment_confirmed_at) {
+            throw new HttpError(409, "The worker must confirm direct payment before this job can be approved.");
+        }
+        const commissionGmd = Math.floor(Number(agreement.amount_gmd) * 0.1);
+        const feeStatus = commissionGmd > 0 ? "due" : "not_due";
+        const workerCreditGmd = 0;
+        database.exec("BEGIN");
+        try {
+            const updated = database.prepare(`
+                UPDATE work_agreements
+                SET status = 'released', commission_gmd = ?, worker_credit_gmd = 0,
+                    fee_status = ?, updated_at = ?
+                WHERE id = ? AND status = ? AND client_payment_reference <> ''
+                    AND worker_payment_confirmed_at IS NOT NULL
+            `).run(commissionGmd, feeStatus, Date.now(), agreementId, expectedStatus);
+            if (!Number(updated.changes)) throw new HttpError(409, "This agreement can no longer release funds.");
+            database.prepare("UPDATE contact_requests SET status = 'closed' WHERE id = ?")
+                .run(agreement.request_id);
+            database.exec("COMMIT");
+        } catch (error) {
+            database.exec("ROLLBACK");
+            throw error;
+        }
+        return { commissionGmd, workerCreditGmd };
+    }
+
     async function handleApi(request, response, url) {
         const { pathname, searchParams } = url;
 
@@ -355,32 +507,7 @@ function createAppServer(options = {}) {
                 return;
             }
             const body = await readJson(request, Math.ceil(MAX_PROFILE_IMAGE_BYTES * 4 / 3) + 4096);
-            if (typeof body.image !== "string" ||
-                !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(body.image)) {
-                throw new HttpError(400, "Choose a valid JPEG, PNG, or WebP photo.");
-            }
-            const inputImage = Buffer.from(body.image, "base64");
-            if (inputImage.length === 0 || inputImage.length > MAX_PROFILE_IMAGE_BYTES ||
-                inputImage.toString("base64") !== body.image) {
-                throw new HttpError(400, "Photo must be smaller than 4 MB.");
-            }
-            const isJpeg = inputImage[0] === 0xff && inputImage[1] === 0xd8 && inputImage[2] === 0xff;
-            const isPng = inputImage.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
-            const isWebp = inputImage.toString("ascii", 0, 4) === "RIFF" &&
-                inputImage.toString("ascii", 8, 12) === "WEBP";
-            if (!isJpeg && !isPng && !isWebp) {
-                throw new HttpError(400, "Only JPEG, PNG, or WebP photos are supported.");
-            }
-            let normalizedImage;
-            try {
-                normalizedImage = await sharp(inputImage, { limitInputPixels: 20_000_000 })
-                    .rotate()
-                    .resize({ width: 512, height: 512, fit: "inside", withoutEnlargement: true })
-                    .jpeg({ quality: 85 })
-                    .toBuffer();
-            } catch {
-                throw new HttpError(400, "This image could not be processed. Choose a valid JPEG, PNG, or WebP photo.");
-            }
+            const normalizedImage = await normalizeImage(body.image);
             database.prepare("UPDATE users SET avatar_data = ?, avatar_mime = 'image/jpeg' WHERE id = ?")
                 .run(normalizedImage, user.id);
             sendJson(response, 200, {
@@ -403,6 +530,90 @@ function createAppServer(options = {}) {
             return;
         }
 
+        if (pathname === "/api/worker-portfolio" && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "worker", response)) return;
+            const body = await readJson(request, Math.ceil(MAX_PROFILE_IMAGE_BYTES * 4 / 3) + 4096);
+            const caption = stringValue(body.caption).slice(0, 300);
+            const image = await normalizeImage(body.image);
+            const slots = database.prepare("SELECT slot FROM worker_portfolio WHERE worker_id = ?")
+                .all(user.id).map(row => Number(row.slot));
+            const slot = [1, 2].find(value => !slots.includes(value));
+            if (!slot) throw new HttpError(409, "A worker profile can contain at most two work photos.");
+            let created;
+            try {
+                created = database.prepare(`
+                    INSERT INTO worker_portfolio (worker_id, slot, image_data, image_mime, caption, created_at)
+                    VALUES (?, ?, ?, 'image/jpeg', ?, ?)
+                `).run(user.id, slot, image, caption, Date.now());
+            } catch (error) {
+                if (error.code === "ERR_SQLITE_ERROR" &&
+                    error.message.includes("worker_portfolio.worker_id, worker_portfolio.slot")) {
+                    throw new HttpError(409, "A worker profile can contain at most two work photos.");
+                }
+                throw error;
+            }
+            sendJson(response, 201, { id: Number(created.lastInsertRowid), caption });
+            return;
+        }
+
+        if (pathname === "/api/worker-portfolio" && request.method === "GET") {
+            const user = requireUser(request, response);
+            if (!user || user.role !== "worker") {
+                sendJson(response, 403, { error: "Only workers can manage portfolio photos." });
+                return;
+            }
+            const photos = database.prepare(`
+                SELECT id, image_data, image_mime, caption, created_at FROM worker_portfolio
+                WHERE worker_id = ? ORDER BY created_at DESC
+            `).all(user.id).map(photo => ({
+                id: Number(photo.id),
+                imageData: Buffer.from(photo.image_data).toString("base64"),
+                mimeType: photo.image_mime,
+                caption: photo.caption,
+                createdAt: new Date(photo.created_at).toISOString()
+            }));
+            sendJson(response, 200, { photos });
+            return;
+        }
+
+        const portfolioMatch = pathname.match(/^\/api\/worker-portfolio\/(\d+)$/);
+        if (portfolioMatch && request.method === "DELETE") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "worker", response)) return;
+            const removed = database.prepare(`
+                DELETE FROM worker_portfolio WHERE id = ? AND worker_id = ?
+            `).run(Number(portfolioMatch[1]), user.id);
+            if (!Number(removed.changes)) throw new HttpError(404, "Work photo not found.");
+            sendJson(response, 200, { ok: true });
+            return;
+        }
+
+        const portfolioCommentsMatch = pathname.match(/^\/api\/portfolio\/(\d+)\/comments$/);
+        if (portfolioCommentsMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "client", response)) return;
+            const body = await readJson(request);
+            const comment = validateText(body.comment, "Comment", 2, 500);
+            const photo = database.prepare(`
+                SELECT p.worker_id FROM worker_portfolio p
+                JOIN worker_profiles w ON w.user_id = p.worker_id
+                WHERE p.id = ? AND w.application_status = 'approved'
+            `).get(Number(portfolioCommentsMatch[1]));
+            if (!photo) throw new HttpError(404, "Work photo not found.");
+            if (!database.prepare(`
+                SELECT 1 FROM contact_requests WHERE client_id = ? AND worker_id = ?
+            `).get(user.id, photo.worker_id)) {
+                throw new HttpError(403, "Contact the worker before commenting on their work.");
+            }
+            const created = database.prepare(`
+                INSERT INTO portfolio_comments (portfolio_id, author_id, comment, created_at)
+                VALUES (?, ?, ?, ?)
+            `).run(Number(portfolioCommentsMatch[1]), user.id, comment, Date.now());
+            sendJson(response, 201, { id: Number(created.lastInsertRowid), comment });
+            return;
+        }
+
         if (pathname === "/api/session" && request.method === "GET") {
             database.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(Date.now());
             const user = loadUser(request);
@@ -419,6 +630,11 @@ function createAppServer(options = {}) {
             const name = validateText(body.name, "Name", 2, 80);
             const phone = validatePhone(body.phone);
             const password = validateText(body.password, "Password", 8, 128);
+            const referralCode = stringValue(body.referralCode).toUpperCase();
+            const referral = referralCode
+                ? database.prepare("SELECT id FROM referral_codes WHERE code = ?").get(referralCode)
+                : null;
+            if (referralCode && !referral) throw new HttpError(400, "That referral link is no longer valid.");
             const profile = role === "worker" ? {
                 skill: validateText(body.skill, "Skill", 2, 80),
                 location: validateText(body.location, "Location", 2, 120),
@@ -442,6 +658,12 @@ function createAppServer(options = {}) {
                             (user_id, skill, location, description, price, application_status)
                         VALUES (?, ?, ?, ?, ?, 'pending')
                     `).run(userId, profile.skill, profile.location, profile.description, profile.price);
+                }
+                if (referral) {
+                    database.prepare(`
+                        INSERT INTO referral_events (referral_id, event_type, user_id, created_at)
+                        VALUES (?, 'signup', ?, ?)
+                    `).run(referral.id, userId, Date.now());
                 }
                 database.exec("COMMIT");
             } catch (error) {
@@ -569,6 +791,76 @@ function createAppServer(options = {}) {
             return;
         }
 
+        const referralVisitMatch = pathname.match(/^\/api\/referrals\/([A-Z0-9]{6,16})\/visit$/i);
+        if (referralVisitMatch && request.method === "POST") {
+            const code = referralVisitMatch[1].toUpperCase();
+            const referral = database.prepare("SELECT id FROM referral_codes WHERE code = ?").get(code);
+            if (!referral) throw new HttpError(404, "Referral link not found.");
+            database.prepare(`
+                INSERT INTO referral_events (referral_id, event_type, created_at)
+                VALUES (?, 'visit', ?)
+            `).run(referral.id, Date.now());
+            sendJson(response, 200, { ok: true });
+            return;
+        }
+
+        const workerProfileMatch = pathname.match(/^\/api\/workers\/(\d+)$/);
+        if (workerProfileMatch && request.method === "GET") {
+            const workerId = Number(workerProfileMatch[1]);
+            const worker = database.prepare(`
+                SELECT u.id, u.name, u.avatar_data, p.skill, p.location, p.description, p.price
+                FROM users u JOIN worker_profiles p ON p.user_id = u.id
+                WHERE u.id = ? AND p.application_status = 'approved'
+            `).get(workerId);
+            if (!worker) throw new HttpError(404, "Worker profile not found.");
+            const reviewRows = database.prepare(`
+                SELECT r.rating, r.feedback, r.created_at, u.name AS reviewer_name
+                FROM worker_reviews r JOIN users u ON u.id = r.reviewer_id
+                WHERE r.worker_id = ? ORDER BY r.created_at DESC LIMIT 100
+            `).all(workerId);
+            const photos = database.prepare(`
+                SELECT id, image_data, image_mime, caption, created_at
+                FROM worker_portfolio WHERE worker_id = ? ORDER BY created_at DESC
+            `).all(workerId).map(photo => ({
+                id: Number(photo.id),
+                imageData: Buffer.from(photo.image_data).toString("base64"),
+                mimeType: photo.image_mime,
+                caption: photo.caption,
+                comments: database.prepare(`
+                    SELECT c.comment, c.created_at, u.name AS author_name
+                    FROM portfolio_comments c JOIN users u ON u.id = c.author_id
+                    WHERE c.portfolio_id = ? ORDER BY c.created_at ASC
+                `).all(photo.id).map(comment => ({
+                    comment: comment.comment,
+                    authorName: comment.author_name,
+                    createdAt: new Date(comment.created_at).toISOString()
+                }))
+            }));
+            sendJson(response, 200, {
+                worker: {
+                    id: Number(worker.id),
+                    name: worker.name,
+                    skill: worker.skill,
+                    location: worker.location,
+                    description: worker.description,
+                    price: worker.price,
+                    avatarUrl: worker.avatar_data ? `/api/users/${worker.id}/avatar` : null,
+                    averageRating: reviewRows.length
+                        ? Number((reviewRows.reduce((sum, review) => sum + review.rating, 0) / reviewRows.length).toFixed(1))
+                        : null,
+                    reviewCount: reviewRows.length,
+                    reviews: reviewRows.map(review => ({
+                        rating: review.rating,
+                        feedback: review.feedback,
+                        reviewerName: review.reviewer_name,
+                        createdAt: new Date(review.created_at).toISOString()
+                    })),
+                    photos
+                }
+            });
+            return;
+        }
+
         if (pathname === "/api/workers" && request.method === "GET") {
             const skill = stringValue(searchParams.get("skill"));
             const location = stringValue(searchParams.get("location"));
@@ -584,7 +876,15 @@ function createAppServer(options = {}) {
                 LIMIT 100
             `).all(skill, skill, location, location).map(worker => ({
                 ...worker,
-                avatarUrl: worker.has_avatar ? `/api/users/${worker.id}/avatar` : null
+                avatarUrl: worker.has_avatar ? `/api/users/${worker.id}/avatar` : null,
+                profileUrl: `/Pages/worker.html?id=${worker.id}`,
+                averageRating: Number(database.prepare(`
+                    SELECT ROUND(AVG(rating), 1) AS rating
+                    FROM worker_reviews WHERE worker_id = ?
+                `).get(worker.id).rating) || null,
+                reviewCount: Number(database.prepare(`
+                    SELECT COUNT(*) AS count FROM worker_reviews WHERE worker_id = ?
+                `).get(worker.id).count)
             }));
             sendJson(response, 200, { workers: rows });
             return;
@@ -661,6 +961,80 @@ function createAppServer(options = {}) {
                 throw new HttpError(404, "Customer care submission not found.");
             }
             sendJson(response, 200, { id: Number(customerCareMatch[1]), status: "reviewed" });
+            return;
+        }
+
+        if (pathname === "/api/admin/conversations" && request.method === "GET") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "admin", response)) return;
+            const messages = database.prepare(`
+                SELECT m.id, m.request_id, m.sender_id, m.message, m.audio_mime,
+                       m.created_at, u.name AS sender_name, c.name AS client_name, w.name AS worker_name,
+                       r.status AS request_status
+                FROM request_messages m
+                JOIN users u ON u.id = m.sender_id
+                JOIN contact_requests r ON r.id = m.request_id
+                JOIN users c ON c.id = r.client_id
+                JOIN users w ON w.id = r.worker_id
+                ORDER BY m.created_at DESC LIMIT 1000
+            `).all().map(message => ({
+                id: Number(message.id),
+                requestId: Number(message.request_id),
+                senderId: Number(message.sender_id),
+                senderName: message.sender_name,
+                clientName: message.client_name,
+                workerName: message.worker_name,
+                requestStatus: message.request_status,
+                message: message.message,
+                audioMime: message.audio_mime,
+                audioUrl: message.audio_mime ? `/api/messages/${message.id}/audio` : null,
+                createdAt: new Date(message.created_at).toISOString()
+            }));
+            sendJson(response, 200, { messages });
+            return;
+        }
+
+        if (pathname === "/api/admin/referrals" && request.method === "GET") {
+            const user = requireUser(request, response);
+            if (!user || !requireAdminLevel(user, "owner", response)) return;
+            const referrals = database.prepare(`
+                SELECT r.id, r.code, r.promoter_name, r.promoter_phone, r.created_at,
+                       SUM(CASE WHEN e.event_type = 'visit' THEN 1 ELSE 0 END) AS visits,
+                       SUM(CASE WHEN e.event_type = 'signup' THEN 1 ELSE 0 END) AS signups
+                FROM referral_codes r LEFT JOIN referral_events e ON e.referral_id = r.id
+                GROUP BY r.id ORDER BY r.created_at DESC
+            `).all().map(referral => ({
+                id: Number(referral.id),
+                code: referral.code,
+                promoterName: referral.promoter_name,
+                promoterPhone: referral.promoter_phone,
+                visits: Number(referral.visits),
+                signups: Number(referral.signups),
+                createdAt: new Date(referral.created_at).toISOString(),
+                shareUrl: `/index.html?ref=${encodeURIComponent(referral.code)}`
+            }));
+            sendJson(response, 200, { referrals });
+            return;
+        }
+
+        if (pathname === "/api/admin/referrals" && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireAdminLevel(user, "owner", response)) return;
+            const body = await readJson(request);
+            const promoterName = validateText(body.promoterName, "Promoter name", 2, 80);
+            const promoterPhone = validatePhone(body.promoterPhone);
+            const code = crypto.randomBytes(6).toString("hex").toUpperCase();
+            const created = database.prepare(`
+                INSERT INTO referral_codes (code, promoter_name, promoter_phone, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?)
+            `).run(code, promoterName, promoterPhone, user.id, Date.now());
+            sendJson(response, 201, {
+                id: Number(created.lastInsertRowid),
+                code,
+                promoterName,
+                promoterPhone,
+                shareUrl: `/index.html?ref=${encodeURIComponent(code)}`
+            });
             return;
         }
 
@@ -875,22 +1249,37 @@ function createAppServer(options = {}) {
                            c.name AS contact_name, c.phone AS contact_phone,
                            c.id AS contact_id,
                            (c.avatar_data IS NOT NULL) AS contact_has_avatar,
-                           p.skill, p.location
+                           p.skill, p.location, a.id AS agreement_id,
+                           a.amount_gmd, a.scope AS agreement_scope, a.status AS agreement_status,
+                           NULL AS worker_payment_phone,
+                           a.client_payment_reference, a.worker_payment_confirmed_at,
+                           a.commission_gmd, a.fee_status, a.fee_wave_launch_url,
+                           a.dispute_reason,
+                           EXISTS(SELECT 1 FROM worker_reviews v WHERE v.request_id = r.id) AS has_review
                     FROM contact_requests r
                     JOIN users c ON c.id = r.client_id
                     JOIN worker_profiles p ON p.user_id = r.worker_id
+                    LEFT JOIN work_agreements a ON a.request_id = r.id
                     WHERE r.worker_id = ?
                     ORDER BY r.created_at DESC
                 `).all(user.id)
                 : database.prepare(`
                     SELECT r.id, r.message, r.status, r.created_at,
                            w.name AS contact_name, NULL AS contact_phone,
+                           CASE WHEN a.status IN ('agreed', 'in_progress', 'submitted')
+                                THEN w.phone ELSE NULL END AS worker_payment_phone,
                            w.id AS contact_id,
                            (w.avatar_data IS NOT NULL) AS contact_has_avatar,
-                           p.skill, p.location
+                           p.skill, p.location, a.id AS agreement_id,
+                           a.amount_gmd, a.scope AS agreement_scope, a.status AS agreement_status,
+                           a.client_payment_reference, a.worker_payment_confirmed_at,
+                           a.commission_gmd, a.fee_status, a.fee_wave_launch_url,
+                           a.dispute_reason,
+                           EXISTS(SELECT 1 FROM worker_reviews v WHERE v.request_id = r.id) AS has_review
                     FROM contact_requests r
                     JOIN users w ON w.id = r.worker_id
                     JOIN worker_profiles p ON p.user_id = r.worker_id
+                    LEFT JOIN work_agreements a ON a.request_id = r.id
                     WHERE r.client_id = ?
                     ORDER BY r.created_at DESC
                 `).all(user.id);
@@ -902,14 +1291,558 @@ function createAppServer(options = {}) {
                     createdAt: new Date(row.created_at).toISOString(),
                     contactName: row.contact_name,
                     contactPhone: row.contact_phone,
+                    workerPaymentPhone: row.worker_payment_phone,
                     contactAvatarUrl: row.contact_has_avatar
                         ? `/api/users/${row.contact_id}/avatar`
                         : null,
                     skill: row.skill,
-                    location: row.location
+                    location: row.location,
+                    hasReview: Boolean(row.has_review),
+                    agreement: row.agreement_id ? {
+                        id: Number(row.agreement_id),
+                        amountGmd: Number(row.amount_gmd),
+                        scope: row.agreement_scope,
+                        status: row.agreement_status,
+                        clientPaymentReference: row.client_payment_reference,
+                        workerPaymentConfirmed: Boolean(row.worker_payment_confirmed_at),
+                        feeGmd: Number(row.commission_gmd),
+                        feeStatus: row.fee_status,
+                        feeCheckoutUrl: row.fee_wave_launch_url,
+                        disputeReason: row.dispute_reason
+                    } : null
                 }))
             });
             return;
+        }
+
+        const messageAudioMatch = pathname.match(/^\/api\/messages\/(\d+)\/audio$/);
+        if (messageAudioMatch && request.method === "GET") {
+            const user = requireUser(request, response);
+            const audio = database.prepare(`
+                SELECT m.audio_data, m.audio_mime, r.client_id, r.worker_id
+                FROM request_messages m JOIN contact_requests r ON r.id = m.request_id
+                WHERE m.id = ?
+            `).get(Number(messageAudioMatch[1]));
+            if (!audio || !audio.audio_data ||
+                (user.role !== "admin" && user.id !== audio.client_id && user.id !== audio.worker_id)) {
+                throw new HttpError(404, "Voice note not found.");
+            }
+            const data = Buffer.from(audio.audio_data, "base64");
+            response.writeHead(200, {
+                "Content-Type": audio.audio_mime,
+                "Content-Length": data.length,
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff"
+            });
+            response.end(data);
+            return;
+        }
+
+        const requestMessagesMatch = pathname.match(/^\/api\/requests\/(\d+)\/messages$/);
+        if (requestMessagesMatch &&
+            (request.method === "GET" || request.method === "POST")) {
+            const user = requireUser(request, response);
+            if (!user || (user.role !== "worker" && user.role !== "client")) {
+                sendJson(response, 403, { error: "Only clients and workers can use this conversation." });
+                return;
+            }
+            const requestId = Number(requestMessagesMatch[1]);
+            const conversation = database.prepare(`
+                SELECT id FROM contact_requests
+                WHERE id = ? AND (client_id = ? OR worker_id = ?)
+            `).get(requestId, user.id, user.id);
+            if (!conversation) throw new HttpError(404, "Conversation not found.");
+
+            if (request.method === "GET") {
+                const messages = database.prepare(`
+                    SELECT m.id, m.sender_id, m.message, m.audio_mime,
+                           m.created_at, u.name AS sender_name
+                    FROM request_messages m JOIN users u ON u.id = m.sender_id
+                    WHERE m.request_id = ? ORDER BY m.created_at ASC, m.id ASC LIMIT 500
+                `).all(requestId).map(message => ({
+                    id: Number(message.id),
+                    senderId: Number(message.sender_id),
+                    senderName: message.sender_name,
+                    message: message.message,
+                    audioMime: message.audio_mime,
+                    audioUrl: message.audio_mime ? `/api/messages/${message.id}/audio` : null,
+                    createdAt: new Date(message.created_at).toISOString()
+                }));
+                sendJson(response, 200, { messages });
+                return;
+            }
+
+            const body = await readJson(request, Math.ceil(1.5 * 1024 * 1024 * 4 / 3) + 8192);
+            const message = stringValue(body.message);
+            const audioData = typeof body.audioData === "string" ? body.audioData : "";
+            let audioMime = "";
+            if (audioData) {
+                audioMime = stringValue(body.audioMime).toLowerCase();
+                if (!["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav", "audio/aac"].includes(audioMime) ||
+                    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(audioData)) {
+                    throw new HttpError(400, "Choose a valid voice note.");
+                }
+                const audio = Buffer.from(audioData, "base64");
+                if (!audio.length || audio.length > 1.5 * 1024 * 1024 || audio.toString("base64") !== audioData) {
+                    throw new HttpError(400, "Voice notes must be smaller than 1.5 MB.");
+                }
+            }
+            if (message.length > 2000 || (!message && !audioData) || (message && audioData)) {
+                throw new HttpError(400, "Send a text message or one voice note (up to 2,000 characters).");
+            }
+            const created = database.prepare(`
+                INSERT INTO request_messages
+                    (request_id, sender_id, message, audio_data, audio_mime, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            `).run(requestId, user.id, message, audioData || null, audioMime || null, Date.now());
+            sendJson(response, 201, { id: Number(created.lastInsertRowid) });
+            return;
+        }
+
+        const reviewMatch = pathname.match(/^\/api\/requests\/(\d+)\/review$/);
+        if (reviewMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "client", response)) return;
+            const body = await readJson(request);
+            const rating = Number(body.rating);
+            if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+                throw new HttpError(400, "Choose a rating from 1 to 5.");
+            }
+            const feedback = validateText(body.feedback, "Feedback", 2, 500);
+            const job = database.prepare(`
+                SELECT worker_id, status FROM contact_requests WHERE id = ? AND client_id = ?
+            `).get(Number(reviewMatch[1]), user.id);
+            if (!job) throw new HttpError(404, "Request not found.");
+            if (job.status !== "closed") throw new HttpError(409, "You can rate the worker after the request is complete.");
+            try {
+                database.prepare(`
+                    INSERT INTO worker_reviews (request_id, reviewer_id, worker_id, rating, feedback, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                `).run(Number(reviewMatch[1]), user.id, job.worker_id, rating, feedback, Date.now());
+            } catch (error) {
+                if (error.code === "ERR_SQLITE_ERROR" &&
+                    error.message.includes("UNIQUE constraint failed: worker_reviews.request_id")) {
+                    throw new HttpError(409, "You have already rated this worker for this request.");
+                }
+                throw error;
+            }
+            sendJson(response, 201, { ok: true });
+            return;
+        }
+
+        const offerMatch = pathname.match(/^\/api\/requests\/(\d+)\/agreement$/);
+        if (offerMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "worker", response)) return;
+            if (user.workerProfile.applicationStatus !== "approved") {
+                throw new HttpError(403, "Your worker application must be approved before proposing an agreement.");
+            }
+            const body = await readJson(request);
+            const amountGmd = Number(body.amountGmd);
+            if (!Number.isSafeInteger(amountGmd) || amountGmd < 1 || amountGmd > 10_000_000) {
+                throw new HttpError(400, "Enter an amount between D1 and D10,000,000.");
+            }
+            const scope = validateText(body.scope, "Job details", 5, 2000);
+            const job = database.prepare(`
+                SELECT id, client_id FROM contact_requests
+                WHERE id = ? AND worker_id = ? AND status = 'accepted'
+            `).get(Number(offerMatch[1]), user.id);
+            if (!job) throw new HttpError(404, "Accept the client request before proposing an agreement.");
+            const existing = database.prepare("SELECT id, status FROM work_agreements WHERE request_id = ?")
+                .get(job.id);
+            if (existing && existing.status !== "proposed") {
+                throw new HttpError(409, "This request already has an agreed or active job.");
+            }
+            const now = Date.now();
+            if (existing) {
+                database.prepare(`
+                    UPDATE work_agreements SET amount_gmd = ?, scope = ?, updated_at = ? WHERE id = ?
+                `).run(amountGmd, scope, now, existing.id);
+                sendJson(response, 200, { agreementId: Number(existing.id), status: "proposed" });
+                return;
+            }
+            const created = database.prepare(`
+                INSERT INTO work_agreements
+                    (request_id, client_id, worker_id, amount_gmd, scope, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?)
+            `).run(job.id, job.client_id, user.id, amountGmd, scope, now, now);
+            sendJson(response, 201, { agreementId: Number(created.lastInsertRowid), status: "proposed" });
+            return;
+        }
+
+        const agreementAcceptMatch = pathname.match(/^\/api\/agreements\/(\d+)\/accept$/);
+        if (agreementAcceptMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "client", response)) return;
+            const updated = database.prepare(`
+                UPDATE work_agreements SET status = 'agreed', updated_at = ?
+                WHERE id = ? AND client_id = ? AND status = 'proposed'
+            `).run(Date.now(), Number(agreementAcceptMatch[1]), user.id);
+            if (!Number(updated.changes)) throw new HttpError(404, "Agreement not found or no longer available.");
+            sendJson(response, 200, { agreementId: Number(agreementAcceptMatch[1]), status: "agreed" });
+            return;
+        }
+
+        const paymentSentMatch = pathname.match(/^\/api\/agreements\/(\d+)\/payment-sent$/);
+        if (paymentSentMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "client", response)) return;
+            const body = await readJson(request);
+            const reference = validateText(body.paymentReference, "Worker payment reference", 4, 120);
+            const updated = database.prepare(`
+                UPDATE work_agreements SET client_payment_reference = ?, updated_at = ?
+                WHERE id = ? AND client_id = ? AND status = 'submitted'
+                    AND client_payment_reference = ''
+            `).run(reference, Date.now(), Number(paymentSentMatch[1]), user.id);
+            if (!Number(updated.changes)) {
+                throw new HttpError(409, "Payment details cannot be changed for this agreement.");
+            }
+            sendJson(response, 200, { status: "payment-reported" });
+            return;
+        }
+
+        const paymentReceivedMatch = pathname.match(/^\/api\/agreements\/(\d+)\/payment-received$/);
+        if (paymentReceivedMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "worker", response)) return;
+            const updated = database.prepare(`
+                UPDATE work_agreements SET worker_payment_confirmed_at = ?, updated_at = ?
+                WHERE id = ? AND worker_id = ? AND status = 'submitted'
+                    AND client_payment_reference <> '' AND worker_payment_confirmed_at IS NULL
+            `).run(Date.now(), Date.now(), Number(paymentReceivedMatch[1]), user.id);
+            if (!Number(updated.changes)) {
+                throw new HttpError(409, "There is no unconfirmed direct payment for this job.");
+            }
+            sendJson(response, 200, { status: "payment-confirmed" });
+            return;
+        }
+
+        const feeCheckoutMatch = pathname.match(/^\/api\/agreements\/(\d+)\/fee-checkout$/);
+        if (feeCheckoutMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "client", response)) return;
+            const agreement = database.prepare(`
+                SELECT id, commission_gmd, status, fee_status,
+                       fee_wave_checkout_id, fee_wave_launch_url
+                FROM work_agreements WHERE id = ? AND client_id = ?
+            `).get(Number(feeCheckoutMatch[1]), user.id);
+            if (!agreement) throw new HttpError(404, "Agreement not found.");
+            if (agreement.status !== "released" || agreement.fee_status !== "due") {
+                throw new HttpError(409, "The GamSkills service fee is not due for this job.");
+            }
+            if (agreement.fee_wave_checkout_id && agreement.fee_wave_launch_url) {
+                sendJson(response, 200, { checkoutUrl: agreement.fee_wave_launch_url });
+                return;
+            }
+            if (agreement.fee_wave_checkout_id === "pending") {
+                throw new HttpError(409, "This fee checkout is being verified. Contact support before retrying.");
+            }
+            if (!waveApiKey) {
+                throw new HttpError(503, "GamSkills fee checkout is not configured. The owner must add WAVE_API_KEY in deployment secrets.");
+            }
+            if (!/^[A-Z]{3}$/.test(waveCurrency)) throw new HttpError(500, "WAVE_CURRENCY must be a three-letter ISO code.");
+            const fallbackOrigin = `${request.socket.encrypted ? "https" : "http"}://${request.headers.host}`;
+            let origin;
+            try {
+                const configuredUrl = new URL(publicSiteUrl || fallbackOrigin);
+                if (!["http:", "https:"].includes(configuredUrl.protocol)) throw new Error("Invalid protocol.");
+                origin = configuredUrl.origin;
+            } catch {
+                throw new HttpError(500, "Set PUBLIC_SITE_URL to the public GamSkills website URL.");
+            }
+            const locked = database.prepare(`
+                UPDATE work_agreements SET fee_wave_checkout_id = 'pending', updated_at = ?
+                WHERE id = ? AND status = 'released' AND fee_status = 'due'
+                    AND fee_wave_checkout_id IS NULL
+            `).run(Date.now(), agreement.id);
+            if (!Number(locked.changes)) throw new HttpError(409, "This fee checkout has already changed.");
+            let checkout;
+            try {
+                checkout = await createCheckoutSession(waveApiKey, {
+                    amount: agreement.commission_gmd,
+                    currency: waveCurrency,
+                    clientReference: `gamskills-fee-${agreement.id}`,
+                    successUrl: `${origin}/Pages/inbox.html?agreement=${agreement.id}`,
+                    errorUrl: `${origin}/Pages/inbox.html?agreement=${agreement.id}&payment=failed`
+                }, waveFetch);
+            } catch (error) {
+                if (error instanceof WaveApiError) {
+                    database.prepare(`
+                        UPDATE work_agreements SET fee_wave_checkout_id = NULL, updated_at = ?
+                        WHERE id = ? AND fee_wave_checkout_id = 'pending'
+                    `).run(Date.now(), agreement.id);
+                    throw new HttpError(502, error.message);
+                }
+                throw error;
+            }
+            database.prepare(`
+                UPDATE work_agreements
+                SET fee_wave_checkout_id = ?, fee_wave_launch_url = ?, updated_at = ?
+                WHERE id = ? AND fee_wave_checkout_id = 'pending'
+            `).run(checkout.id, checkout.launchUrl, Date.now(), agreement.id);
+            sendJson(response, 200, { checkoutUrl: checkout.launchUrl });
+            return;
+        }
+
+        const agreementMatch = pathname.match(/^\/api\/agreements\/(\d+)$/);
+        if (agreementMatch && request.method === "GET") {
+            const user = requireUser(request, response);
+            const agreement = database.prepare(`
+                SELECT a.*, r.status AS request_status, w.phone AS worker_payment_phone
+                FROM work_agreements a
+                JOIN contact_requests r ON r.id = a.request_id
+                JOIN users w ON w.id = a.worker_id
+                WHERE a.id = ?
+            `).get(Number(agreementMatch[1]));
+            if (!agreement || (user.role !== "admin" &&
+                user.id !== agreement.client_id && user.id !== agreement.worker_id)) {
+                throw new HttpError(404, "Agreement not found.");
+            }
+            let feePaymentStatus = agreement.fee_status === "paid" ? "succeeded" : null;
+            if (agreement.fee_status === "due" &&
+                agreement.fee_wave_checkout_id &&
+                agreement.fee_wave_checkout_id !== "pending" &&
+                waveApiKey) {
+                let checkout;
+                try {
+                    checkout = await getCheckoutSession(
+                        waveApiKey, agreement.fee_wave_checkout_id, waveFetch);
+                } catch (error) {
+                    if (error instanceof WaveApiError) throw new HttpError(502, error.message);
+                    throw error;
+                }
+                if (checkout.client_reference !== `gamskills-fee-${agreement.id}` ||
+                    String(checkout.amount) !== String(agreement.commission_gmd) ||
+                    checkout.currency !== waveCurrency) {
+                    throw new HttpError(502, "Wave payment details do not match the GamSkills fee.");
+                }
+                feePaymentStatus = checkout.payment_status;
+                if (checkout.checkout_status === "complete" && checkout.payment_status === "succeeded") {
+                    database.prepare(`
+                        UPDATE work_agreements
+                        SET fee_status = 'paid', fee_paid_at = ?, updated_at = ?
+                        WHERE id = ? AND status = 'released' AND fee_status = 'due'
+                    `).run(Date.now(), Date.now(), agreement.id);
+                    agreement.fee_status = "paid";
+                }
+            }
+            const evidence = database.prepare(`
+                SELECT id, kind, image_mime, caption, created_at FROM work_evidence
+                WHERE agreement_id = ? ORDER BY kind
+            `).all(agreement.id);
+            sendJson(response, 200, {
+                agreement: {
+                    id: Number(agreement.id),
+                    requestId: Number(agreement.request_id),
+                    amountGmd: Number(agreement.amount_gmd),
+                    scope: agreement.scope,
+                    status: agreement.status,
+                    disputeReason: agreement.dispute_reason,
+                    workerPaymentPhone: user.role === "client" &&
+                        ["agreed", "in_progress", "submitted"].includes(agreement.status)
+                        ? agreement.worker_payment_phone
+                        : null,
+                    clientPaymentReference: agreement.client_payment_reference,
+                    workerPaymentConfirmed: Boolean(agreement.worker_payment_confirmed_at),
+                    commissionGmd: Number(agreement.commission_gmd),
+                    feeStatus: agreement.fee_status,
+                    feeCheckoutUrl: agreement.fee_wave_launch_url,
+                    feePaymentStatus,
+                    evidence: evidence.map(item => ({
+                        id: Number(item.id),
+                        kind: item.kind,
+                        mimeType: item.image_mime,
+                        caption: item.caption,
+                        imageUrl: `/api/agreements/${agreement.id}/evidence/${item.id}`,
+                        createdAt: new Date(item.created_at).toISOString()
+                    }))
+                }
+            });
+            return;
+        }
+
+        const agreementStartMatch = pathname.match(/^\/api\/agreements\/(\d+)\/start$/);
+        if (agreementStartMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "worker", response)) return;
+            const updated = database.prepare(`
+                UPDATE work_agreements SET status = 'in_progress', updated_at = ?
+                WHERE id = ? AND worker_id = ? AND status = 'agreed'
+            `).run(Date.now(), Number(agreementStartMatch[1]), user.id);
+            if (!Number(updated.changes)) throw new HttpError(409, "The client must agree to the job price before work starts.");
+            sendJson(response, 200, { status: "in_progress" });
+            return;
+        }
+
+        const evidenceImageMatch = pathname.match(/^\/api\/agreements\/(\d+)\/evidence\/(\d+)$/);
+        if (evidenceImageMatch && request.method === "GET") {
+            const user = requireUser(request, response);
+            const item = database.prepare(`
+                SELECT e.image_data, e.image_mime, a.client_id, a.worker_id
+                FROM work_evidence e JOIN work_agreements a ON a.id = e.agreement_id
+                WHERE e.id = ? AND e.agreement_id = ?
+            `).get(Number(evidenceImageMatch[2]), Number(evidenceImageMatch[1]));
+            if (!item || (user.role !== "admin" &&
+                user.id !== item.client_id && user.id !== item.worker_id)) {
+                throw new HttpError(404, "Work photo not found.");
+            }
+            const image = Buffer.from(item.image_data, "base64");
+            response.writeHead(200, {
+                "Content-Type": item.image_mime,
+                "Content-Length": image.length,
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff"
+            });
+            response.end(image);
+            return;
+        }
+
+        const evidenceMatch = pathname.match(/^\/api\/agreements\/(\d+)\/evidence$/);
+        if (evidenceMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "worker", response)) return;
+            const agreement = database.prepare(`
+                SELECT id, status FROM work_agreements WHERE id = ? AND worker_id = ?
+            `).get(Number(evidenceMatch[1]), user.id);
+            if (!agreement) throw new HttpError(404, "Agreement not found.");
+            const body = await readJson(request, Math.ceil(MAX_PROFILE_IMAGE_BYTES * 4 / 3) + 4096);
+            if (body.kind !== "before" && body.kind !== "after") {
+                throw new HttpError(400, "Choose a before-work or after-work photo.");
+            }
+            if (body.kind === "before" && agreement.status !== "in_progress") {
+                throw new HttpError(409, "Start the agreed job before uploading the before-work photo.");
+            }
+            if (body.kind === "after" && agreement.status !== "in_progress") {
+                throw new HttpError(409, "Start the agreed job before submitting after-work photos.");
+            }
+            if (body.kind === "after" && !database.prepare(`
+                SELECT 1 FROM work_evidence WHERE agreement_id = ? AND kind = 'before'
+            `).get(agreement.id)) {
+                throw new HttpError(409, "Upload the before-work photo before the after-work photo.");
+            }
+            const image = await normalizeImage(body.image);
+            const now = Date.now();
+            database.prepare(`
+                INSERT INTO work_evidence (agreement_id, worker_id, kind, image_data, image_mime, caption, created_at)
+                VALUES (?, ?, ?, ?, 'image/jpeg', ?, ?)
+                ON CONFLICT(agreement_id, kind) DO UPDATE SET
+                    image_data = excluded.image_data, image_mime = excluded.image_mime,
+                    caption = excluded.caption, created_at = excluded.created_at
+            `).run(agreement.id, user.id, body.kind, image.toString("base64"),
+                stringValue(body.caption).slice(0, 300), now);
+            if (body.kind === "after") {
+                database.prepare(`
+                    UPDATE work_agreements SET status = 'submitted', updated_at = ?
+                    WHERE id = ? AND status = 'in_progress'
+                `).run(now, agreement.id);
+            }
+            sendJson(response, 201, { kind: body.kind });
+            return;
+        }
+
+        const agreementApproveMatch = pathname.match(/^\/api\/agreements\/(\d+)\/approve$/);
+        if (agreementApproveMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "client", response)) return;
+            const agreement = database.prepare(`
+                SELECT id, client_payment_reference, worker_payment_confirmed_at
+                FROM work_agreements
+                WHERE id = ? AND client_id = ? AND status = 'submitted'
+            `).get(Number(agreementApproveMatch[1]), user.id);
+            if (!agreement) throw new HttpError(409, "The completed job and after-work photo must be submitted before approval.");
+            if (!agreement.client_payment_reference || !agreement.worker_payment_confirmed_at) {
+                throw new HttpError(409, "Wait for the worker to confirm they received your direct payment.");
+            }
+            const completion = releaseAgreement(agreement.id, "submitted");
+            sendJson(response, 200, { status: "released", ...completion });
+            return;
+        }
+
+        const agreementDisputeMatch = pathname.match(/^\/api\/agreements\/(\d+)\/dispute$/);
+        if (agreementDisputeMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "client", response)) return;
+            const body = await readJson(request);
+            const reason = validateText(body.reason, "Issue description", 5, 1000);
+            const updated = database.prepare(`
+                UPDATE work_agreements SET status = 'disputed', dispute_reason = ?, updated_at = ?
+                WHERE id = ? AND client_id = ? AND status IN ('in_progress', 'submitted')
+            `).run(reason, Date.now(), Number(agreementDisputeMatch[1]), user.id);
+            if (!Number(updated.changes)) throw new HttpError(409, "This agreement is not available for a dispute.");
+            sendJson(response, 200, { status: "disputed" });
+            return;
+        }
+
+        if (pathname === "/api/admin/agreements" && request.method === "GET") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "admin", response)) return;
+            const agreements = database.prepare(`
+                SELECT a.id, a.request_id, a.client_id, a.worker_id, a.amount_gmd, a.status,
+                       a.dispute_reason, a.client_payment_reference,
+                       a.worker_payment_confirmed_at, a.commission_gmd,
+                       a.fee_status, a.fee_wave_checkout_id, a.created_at,
+                       c.name AS client_name, w.name AS worker_name
+                FROM work_agreements a
+                JOIN users c ON c.id = a.client_id JOIN users w ON w.id = a.worker_id
+                ORDER BY CASE a.status WHEN 'disputed' THEN 0 ELSE 1 END, a.updated_at DESC
+            `).all().map(item => ({
+                id: Number(item.id),
+                requestId: Number(item.request_id),
+                clientName: item.client_name,
+                workerName: item.worker_name,
+                amountGmd: Number(item.amount_gmd),
+                status: item.status,
+                disputeReason: item.dispute_reason,
+                clientPaymentReference: item.client_payment_reference,
+                workerPaymentConfirmed: Boolean(item.worker_payment_confirmed_at),
+                feeGmd: Number(item.commission_gmd),
+                feeStatus: item.fee_status,
+                feeCheckoutPending: item.fee_wave_checkout_id === "pending",
+                createdAt: new Date(item.created_at).toISOString()
+            }));
+            sendJson(response, 200, { agreements });
+            return;
+        }
+
+        const adminAgreementMatch = pathname.match(/^\/api\/admin\/agreements\/(\d+)$/);
+        if (adminAgreementMatch && request.method === "PATCH") {
+            const user = requireUser(request, response);
+            if (!user || !requireRole(user, "admin", response)) return;
+            const body = await readJson(request);
+            const agreementId = Number(adminAgreementMatch[1]);
+            if (body.resolution === "retry-fee-checkout") {
+                if (!requireAdminLevel(user, "owner", response)) return;
+                const reset = database.prepare(`
+                    UPDATE work_agreements
+                    SET fee_wave_checkout_id = NULL, fee_wave_launch_url = NULL, updated_at = ?
+                    WHERE id = ? AND status = 'released' AND fee_status = 'due'
+                        AND fee_wave_checkout_id = 'pending'
+                `).run(Date.now(), agreementId);
+                if (!Number(reset.changes)) throw new HttpError(409, "This fee checkout is not available for retry.");
+                sendJson(response, 200, { feeStatus: "due" });
+                return;
+            }
+            if (body.resolution === "release") {
+                const completion = releaseAgreement(agreementId, "disputed");
+                sendJson(response, 200, { status: "released", ...completion });
+                return;
+            }
+            if (body.resolution === "waive-fee") {
+                const updated = database.prepare(`
+                    UPDATE work_agreements
+                    SET status = 'refunded', commission_gmd = 0, worker_credit_gmd = 0,
+                        fee_status = 'waived', updated_at = ?
+                    WHERE id = ? AND status = 'disputed'
+                `).run(Date.now(), agreementId);
+                if (!Number(updated.changes)) throw new HttpError(409, "This disputed agreement is no longer available.");
+                database.prepare(`
+                    UPDATE contact_requests SET status = 'closed'
+                    WHERE id = (SELECT request_id FROM work_agreements WHERE id = ?)
+                `).run(agreementId);
+                sendJson(response, 200, { status: "refunded", feeStatus: "waived" });
+                return;
+            }
+            throw new HttpError(400, "Choose a completion or waive-fee resolution.");
         }
 
         const requestMatch = pathname.match(/^\/api\/requests\/(\d+)$/);
@@ -923,6 +1856,14 @@ function createAppServer(options = {}) {
             const body = await readJson(request);
             if (body.status !== "accepted" && body.status !== "closed") {
                 throw new HttpError(400, "Status must be accepted or closed.");
+            }
+            if (body.status === "closed") {
+                const agreement = database.prepare(`
+                    SELECT status FROM work_agreements WHERE request_id = ?
+                `).get(Number(requestMatch[1]));
+                if (agreement && agreement.status !== "released" && agreement.status !== "refunded") {
+                    throw new HttpError(409, "Resolve the active job agreement before closing this request.");
+                }
             }
             const result = database.prepare(`
                 UPDATE contact_requests SET status = ?
@@ -1002,7 +1943,7 @@ function createAppServer(options = {}) {
                 response.destroy(error);
                 return;
             }
-            if (error instanceof HttpError) {
+            if (error instanceof HttpError || error instanceof InvalidImageError) {
                 sendJson(response, error.status, { error: error.message });
                 return;
             }
@@ -1046,10 +1987,12 @@ function createAppServer(options = {}) {
             return;
         }
 
-        const relativePath = decodedPath === "/" || decodedPath === "/index.html"
+        const relativePath = decodedPath === "/beta-app" || decodedPath === "/beta-app/"
+            ? "beta-app/index.html"
+            : decodedPath === "/" || decodedPath === "/index.html"
             ? "index.html"
             : decodedPath.slice(1);
-        const allowedRoots = ["Pages", "colors", "images", "javascript", "video"];
+        const allowedRoots = ["Pages", "beta-app", "colors", "images", "javascript", "video"];
         const rootName = relativePath.split("/")[0];
         if (relativePath !== "index.html" && !allowedRoots.includes(rootName)) {
             sendJson(response, 404, { error: "Page not found." });
@@ -1074,7 +2017,8 @@ function createAppServer(options = {}) {
         response.writeHead(200, {
             "Content-Type": contentType,
             "Content-Length": file.length,
-            "Cache-Control": pathname === "/Pages/admin.html" ? "no-store" : "no-cache"
+            "Cache-Control": pathname === "/Pages/admin.html" ? "no-store" : "no-cache",
+            ...(pathname === "/beta-app/sw.js" ? { "Service-Worker-Allowed": "/" } : {})
         });
         response.end(request.method === "HEAD" ? undefined : file);
     }

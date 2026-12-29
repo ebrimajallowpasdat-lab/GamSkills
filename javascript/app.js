@@ -1,6 +1,9 @@
 "use strict";
 
 let activeUser = null;
+let activeConversationId = null;
+let activeRecorder = null;
+let recordedVoiceNote = null;
 
 async function apiRequest(url, options = {}) {
     const headers = new Headers(options.headers || {});
@@ -67,8 +70,12 @@ function renderWorkers(workers) {
         details.className = "worker-info";
         addTextElement(details, "h2", worker.name);
         addTextElement(details, "p", `${worker.skill} · ${worker.location}`);
+        if (worker.averageRating) {
+            addTextElement(details, "p", `★ ${worker.averageRating} · ${worker.reviewCount} reviews`, "muted-text");
+        }
         if (worker.description) addTextElement(details, "p", worker.description);
         if (worker.price) addTextElement(details, "p", worker.price, "price");
+        details.append(makeLink("View full profile", worker.profileUrl || `/Pages/worker.html?id=${worker.id}`));
 
         if (activeUser && activeUser.role === "client") {
             const contactButton = document.createElement("button");
@@ -87,6 +94,120 @@ function renderWorkers(workers) {
         card.append(details);
         list.append(card);
     }
+}
+
+async function loadPublicWorkerProfile() {
+    const container = document.getElementById("public-worker-profile");
+    if (!container) return;
+    const workerId = new URLSearchParams(window.location.search).get("id");
+    if (!/^\d+$/.test(workerId || "")) {
+        setMessage(document.getElementById("worker-profile-message"), "Choose a valid worker profile.", true);
+        return;
+    }
+    try {
+        const result = await apiRequest(`/api/workers/${workerId}`);
+        renderPublicWorkerProfile(result.worker);
+    } catch (error) {
+        setMessage(document.getElementById("worker-profile-message"), error.message, true);
+    }
+}
+
+function renderPublicWorkerProfile(worker) {
+    const container = document.getElementById("public-worker-profile");
+    container.replaceChildren();
+    const header = document.createElement("header");
+    header.className = "public-worker-header";
+    const image = document.createElement("img");
+    image.src = worker.avatarUrl || "/images/logo.webp";
+    image.alt = worker.avatarUrl ? `${worker.name}'s profile photo` : "";
+    header.append(image);
+    const introduction = document.createElement("div");
+    addTextElement(introduction, "h1", worker.name);
+    addTextElement(introduction, "p", `${worker.skill} · ${worker.location}`);
+    addTextElement(introduction, "p", worker.averageRating
+        ? `★ ${worker.averageRating} from ${worker.reviewCount} reviews`
+        : "New worker · no reviews yet");
+    if (worker.price) addTextElement(introduction, "p", worker.price, "price");
+    if (activeUser?.role === "client") {
+        const contactButton = document.createElement("button");
+        contactButton.type = "button";
+        contactButton.textContent = "Contact worker";
+        contactButton.addEventListener("click", () => openContactDialog(worker));
+        introduction.append(contactButton);
+    } else if (!activeUser) {
+        introduction.append(makeLink("Log in to contact", "/Pages/login_form.html"));
+    }
+    header.append(introduction);
+    container.append(header);
+    if (worker.description) {
+        const about = document.createElement("section");
+        about.className = "empty-state";
+        addTextElement(about, "h2", "About");
+        addTextElement(about, "p", worker.description);
+        container.append(about);
+    }
+    addTextElement(container, "h2", "Work photos");
+    const gallery = document.createElement("section");
+    gallery.className = "portfolio-grid";
+    if (!worker.photos.length) addTextElement(gallery, "p", "No work photos have been added yet.", "empty-state");
+    for (const photo of worker.photos) {
+        const card = document.createElement("article");
+        card.className = "portfolio-card";
+        const photoImage = document.createElement("img");
+        photoImage.src = `data:${photo.mimeType};base64,${photo.imageData}`;
+        photoImage.alt = photo.caption || `${worker.name}'s work`;
+        card.append(photoImage);
+        if (photo.caption) addTextElement(card, "p", photo.caption);
+        const comments = document.createElement("section");
+        comments.className = "portfolio-comments";
+        addTextElement(comments, "h3", "Comments");
+        for (const item of photo.comments) {
+            addTextElement(comments, "p", `${item.authorName}: ${item.comment}`);
+        }
+        if (activeUser?.role === "client") {
+            const form = document.createElement("form");
+            const input = document.createElement("textarea");
+            input.rows = 2;
+            input.maxLength = 500;
+            input.required = true;
+            input.placeholder = "Comment on this work";
+            input.setAttribute("aria-label", "Comment on this work");
+            const button = document.createElement("button");
+            button.type = "submit";
+            button.textContent = "Add comment";
+            const message = addTextElement(form, "p", "", "form-message");
+            form.append(input, button);
+            form.addEventListener("submit", async event => {
+                event.preventDefault();
+                setMessage(message, "Adding comment...");
+                try {
+                    await apiRequest(`/api/portfolio/${photo.id}/comments`, {
+                        method: "POST",
+                        body: JSON.stringify({ comment: input.value.trim() })
+                    });
+                    await loadPublicWorkerProfile();
+                } catch (error) {
+                    setMessage(message, error.message, true);
+                }
+            });
+            comments.append(form);
+        }
+        card.append(comments);
+        gallery.append(card);
+    }
+    container.append(gallery);
+    addTextElement(container, "h2", "Client feedback");
+    const reviews = document.createElement("section");
+    reviews.className = "application-list";
+    if (!worker.reviews.length) addTextElement(reviews, "p", "No client feedback yet.", "empty-state");
+    for (const review of worker.reviews) {
+        const card = document.createElement("article");
+        card.className = "review-card";
+        addTextElement(card, "strong", `${"★".repeat(review.rating)}${"☆".repeat(5 - review.rating)} · ${review.reviewerName}`);
+        addTextElement(card, "p", review.feedback);
+        reviews.append(card);
+    }
+    container.append(reviews);
 }
 
 async function loadWorkers() {
@@ -206,12 +327,15 @@ function bindRegisterForm() {
         const body = Object.fromEntries(fields.entries());
         delete body.confirmPassword;
         body.role = form.dataset.role;
+        const referralCode = sessionStorage.getItem("gamskills-referral-code");
+        if (referralCode) body.referralCode = referralCode;
         setMessage(message, "Creating your account...");
         try {
             await apiRequest("/api/auth/register", {
                 method: "POST",
                 body: JSON.stringify(body)
             });
+            sessionStorage.removeItem("gamskills-referral-code");
             window.location.assign("/index.html");
         } catch (error) {
             setMessage(message, error.message, true);
@@ -350,6 +474,8 @@ async function loadProfile() {
             setMessage(message, error.message, true);
         }
     });
+    bindPortfolioForm();
+    await loadWorkerPortfolio();
 }
 
 function bytesToBase64(bytes) {
@@ -359,6 +485,76 @@ function bytesToBase64(bytes) {
         binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
     }
     return btoa(binary);
+}
+
+function bindPortfolioForm() {
+    const form = document.getElementById("portfolio-form");
+    if (!form) return;
+    const fileInput = document.getElementById("portfolio-photo");
+    form.addEventListener("submit", async event => {
+        event.preventDefault();
+        const message = form.querySelector(".form-message");
+        const file = fileInput.files[0];
+        if (!file || !["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
+            file.size > 4 * 1024 * 1024) {
+            setMessage(message, "Choose a JPEG, PNG, or WebP work photo smaller than 4 MB.", true);
+            return;
+        }
+        setMessage(message, "Uploading and optimizing your work photo...");
+        try {
+            await apiRequest("/api/worker-portfolio", {
+                method: "POST",
+                body: JSON.stringify({
+                    image: bytesToBase64(new Uint8Array(await file.arrayBuffer())),
+                    caption: document.getElementById("portfolio-caption").value.trim()
+                })
+            });
+            form.reset();
+            setMessage(message, "Work photo added to your portfolio.");
+            await loadWorkerPortfolio();
+        } catch (error) {
+            setMessage(message, error.message, true);
+        }
+    });
+}
+
+async function loadWorkerPortfolio() {
+    const list = document.getElementById("my-portfolio");
+    if (!list) return;
+    try {
+        const result = await apiRequest("/api/worker-portfolio");
+        list.replaceChildren();
+        if (!result.photos.length) {
+            addTextElement(list, "p", "Add your first work photo.", "empty-state");
+            return;
+        }
+        for (const photo of result.photos) {
+            const card = document.createElement("article");
+            card.className = "portfolio-card";
+            const image = document.createElement("img");
+            image.src = `data:${photo.mimeType};base64,${photo.imageData}`;
+            image.alt = photo.caption || "Worker portfolio photo";
+            card.append(image);
+            if (photo.caption) addTextElement(card, "p", photo.caption);
+            const removeButton = document.createElement("button");
+            removeButton.type = "button";
+            removeButton.className = "secondary-button";
+            removeButton.textContent = "Delete work photo";
+            removeButton.addEventListener("click", async () => {
+                if (!window.confirm("Delete this work photo?")) return;
+                try {
+                    await apiRequest(`/api/worker-portfolio/${photo.id}`, { method: "DELETE" });
+                    await loadWorkerPortfolio();
+                } catch (error) {
+                    setMessage(document.getElementById("application-status"), error.message, true);
+                }
+            });
+            card.append(removeButton);
+            list.append(card);
+        }
+    } catch (error) {
+        setMessage(document.getElementById("application-status"), error.message, true);
+    }
 }
 
 function bindAvatarForm() {
@@ -449,6 +645,12 @@ function renderRequests(requests, role) {
         addTextElement(card, "p", request.location, "muted-text");
         addTextElement(card, "p", request.message);
         addTextElement(card, "p", `${request.status} · ${new Date(request.createdAt).toLocaleString()}`, "request-status");
+        const chatButton = document.createElement("button");
+        chatButton.type = "button";
+        chatButton.textContent = "Open conversation";
+        chatButton.addEventListener("click", () => openConversation(request));
+        card.append(chatButton);
+        renderAgreementControls(card, request, role);
         if (role === "worker" && request.contactPhone) {
             card.append(makeLink(`Call ${request.contactName}`, `tel:${request.contactPhone}`));
             if (request.status !== "closed") {
@@ -459,8 +661,488 @@ function renderRequests(requests, role) {
                 card.append(button);
             }
         }
+        if (role === "client" && request.status === "closed" && !request.hasReview) {
+            const reviewForm = document.createElement("form");
+            reviewForm.className = "review-form";
+            const ratingLabel = document.createElement("label");
+            ratingLabel.className = "rating-select";
+            ratingLabel.append(document.createTextNode("Rate this worker"));
+            const rating = document.createElement("select");
+            rating.setAttribute("aria-label", "Worker rating");
+            rating.required = true;
+            for (let value = 5; value >= 1; value -= 1) {
+                const option = document.createElement("option");
+                option.value = String(value);
+                option.textContent = `${value} ${value === 1 ? "star" : "stars"}`;
+                rating.append(option);
+            }
+            ratingLabel.append(rating);
+            const feedback = document.createElement("textarea");
+            feedback.rows = 2;
+            feedback.maxLength = 500;
+            feedback.minLength = 2;
+            feedback.required = true;
+            feedback.placeholder = "Share feedback about the work";
+            const submit = document.createElement("button");
+            submit.type = "submit";
+            submit.textContent = "Submit rating";
+            const result = addTextElement(reviewForm, "p", "", "form-message");
+            reviewForm.append(ratingLabel, feedback, submit);
+            reviewForm.addEventListener("submit", async event => {
+                event.preventDefault();
+                setMessage(result, "Submitting your rating...");
+                try {
+                    await apiRequest(`/api/requests/${request.id}/review`, {
+                        method: "POST",
+                        body: JSON.stringify({ rating: Number(rating.value), feedback: feedback.value.trim() })
+                    });
+                    await loadRequests();
+                } catch (error) {
+                    setMessage(result, error.message, true);
+                }
+            });
+            card.append(reviewForm);
+        } else if (role === "client" && request.hasReview) {
+            addTextElement(card, "p", "You rated this worker.", "muted-text");
+        }
         list.append(card);
     }
+}
+
+function agreementButton(parent, label, action, className = "") {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    if (className) button.className = className;
+    button.addEventListener("click", action);
+    parent.append(button);
+    return button;
+}
+
+function renderAgreementControls(card, request, role) {
+    const panel = document.createElement("section");
+    panel.className = "agreement-panel";
+    addTextElement(panel, "h3", "Job agreement");
+    const agreement = request.agreement;
+    if (!agreement) {
+        if (role === "worker" && request.status === "accepted") {
+            const form = document.createElement("form");
+            form.className = "agreement-form";
+            const amountLabel = addTextElement(form, "label", "Agreed price (whole GMD)");
+            const amount = document.createElement("input");
+            amount.type = "number";
+            amount.min = "1";
+            amount.max = "10000000";
+            amount.step = "1";
+            amount.required = true;
+            amountLabel.append(amount);
+            const scopeLabel = addTextElement(form, "label", "Work included");
+            const scope = document.createElement("textarea");
+            scope.rows = 3;
+            scope.minLength = 5;
+            scope.maxLength = 2000;
+            scope.required = true;
+            scopeLabel.append(scope);
+            const submit = document.createElement("button");
+            submit.type = "submit";
+            submit.textContent = "Send price agreement";
+            const status = addTextElement(form, "p", "", "form-message");
+            form.append(submit);
+            form.addEventListener("submit", async event => {
+                event.preventDefault();
+                setMessage(status, "Sending price agreement...");
+                try {
+                    await apiRequest(`/api/requests/${request.id}/agreement`, {
+                        method: "POST",
+                        body: JSON.stringify({ amountGmd: Number(amount.value), scope: scope.value.trim() })
+                    });
+                    await loadRequests();
+                } catch (error) {
+                    setMessage(status, error.message, true);
+                }
+            });
+            panel.append(form);
+        } else {
+            addTextElement(panel, "p", "No price agreement yet.", "muted-text");
+        }
+        card.append(panel);
+        return;
+    }
+
+    addTextElement(panel, "p", `${agreement.status.replace("_", " ")} · D${agreement.amountGmd}`, "request-status");
+    addTextElement(panel, "p", agreement.scope);
+    if (agreement.disputeReason) {
+        addTextElement(panel, "p", `Reported issue: ${agreement.disputeReason}`, "error-message");
+    }
+    if (agreement.status === "proposed" && role === "client") {
+        agreementButton(panel, "Agree to the job price", async () => {
+            try {
+                await apiRequest(`/api/agreements/${agreement.id}/accept`, { method: "POST", body: "{}" });
+                await loadRequests();
+            } catch (error) {
+                setMessage(document.getElementById("page-message"), error.message, true);
+            }
+        });
+    } else if (agreement.status === "agreed" && role === "client") {
+        addTextElement(panel, "p",
+            `When the work is complete, pay D${agreement.amountGmd} directly to the worker's mobile-money number ${request.workerPaymentPhone || "shared privately"}. GamSkills never receives the job price.`);
+    } else if (agreement.status === "agreed" && role === "worker") {
+        agreementButton(panel, "Start agreed job", async () => {
+            try {
+                await apiRequest(`/api/agreements/${agreement.id}/start`, { method: "POST", body: "{}" });
+                await loadRequests();
+            } catch (error) {
+                setMessage(document.getElementById("page-message"), error.message, true);
+            }
+        });
+    } else if (agreement.status === "in_progress" && role === "worker") {
+        addEvidenceUpload(panel, agreement.id, "before", "Upload before-work photo");
+        addEvidenceUpload(panel, agreement.id, "after", "Submit after-work photo");
+    } else if (agreement.status === "submitted" && role === "client") {
+        void loadAgreementEvidence(panel, agreement.id);
+        addTextElement(panel, "p",
+            `Review the photos, then send D${agreement.amountGmd} directly to the worker at ${request.workerPaymentPhone || "the number they shared privately"}. Do not send the job price to GamSkills.`);
+        if (!agreement.clientPaymentReference) {
+            addDirectPaymentReferenceForm(panel, agreement.id);
+        } else {
+            addTextElement(panel, "p",
+                `You reported direct payment reference: ${agreement.clientPaymentReference}.`);
+            addTextElement(panel, "p", agreement.workerPaymentConfirmed
+                ? "The worker confirmed receiving your direct payment."
+                : "Waiting for the worker to confirm receipt.");
+        }
+        if (agreement.workerPaymentConfirmed) {
+            agreementButton(panel, "Approve completed work", async () => {
+                if (!window.confirm("Confirm the completed job? The worker keeps the direct payment; a separate 10% GamSkills fee will then be due.")) return;
+                try {
+                    await apiRequest(`/api/agreements/${agreement.id}/approve`, { method: "POST", body: "{}" });
+                    await loadRequests();
+                } catch (error) {
+                    setMessage(document.getElementById("page-message"), error.message, true);
+                }
+            });
+        }
+        addDisputeForm(panel, agreement.id);
+    } else if (agreement.status === "submitted" && role === "worker") {
+        if (agreement.clientPaymentReference && !agreement.workerPaymentConfirmed) {
+            addTextElement(panel, "p",
+                `The client reported sending direct payment with reference ${agreement.clientPaymentReference}. Confirm only after checking your mobile-money account.`);
+            agreementButton(panel, "Confirm direct payment received", async () => {
+                try {
+                    await apiRequest(`/api/agreements/${agreement.id}/payment-received`,
+                        { method: "POST", body: "{}" });
+                    await loadRequests();
+                } catch (error) {
+                    setMessage(document.getElementById("page-message"), error.message, true);
+                }
+            });
+        } else {
+            addTextElement(panel, "p", agreement.workerPaymentConfirmed
+                ? "You confirmed receiving the client's direct payment. Waiting for client approval."
+                : "After-work photos sent. Waiting for the client's direct payment reference.");
+        }
+    } else if (agreement.status === "in_progress" && role === "client") {
+        addDisputeForm(panel, agreement.id);
+    } else if (agreement.status === "released") {
+        addTextElement(panel, "p",
+            "Work approved. The worker receives the full agreed job price directly; GamSkills did not hold or split that payment.");
+        if (role === "client" && agreement.feeStatus === "due") {
+            addTextElement(panel, "p", `Separate GamSkills service fee due: D${agreement.feeGmd}.`);
+            if (agreement.feeCheckoutUrl) {
+                panel.append(makeLink("Continue to GamSkills fee checkout", agreement.feeCheckoutUrl));
+            }
+            agreementButton(panel, `Pay GamSkills service fee · D${agreement.feeGmd}`, async () => {
+                try {
+                    const checkout = await apiRequest(`/api/agreements/${agreement.id}/fee-checkout`, {
+                        method: "POST",
+                        body: "{}"
+                    });
+                    window.location.assign(checkout.checkoutUrl);
+                } catch (error) {
+                    setMessage(document.getElementById("page-message"), error.message, true);
+                }
+            });
+            agreementButton(panel, "Check GamSkills fee status", async () => {
+                try {
+                    const result = await apiRequest(`/api/agreements/${agreement.id}`);
+                    setMessage(document.getElementById("page-message"),
+                        result.agreement.feeStatus === "paid"
+                            ? "GamSkills fee payment confirmed."
+                            : "The separate GamSkills fee is not confirmed yet.",
+                        result.agreement.feeStatus !== "paid");
+                    await loadRequests();
+                } catch (error) {
+                    setMessage(document.getElementById("page-message"), error.message, true);
+                }
+            }, "secondary-button");
+        } else if (agreement.feeStatus === "paid") {
+            addTextElement(panel, "p", "The separate GamSkills service fee is paid.");
+        } else {
+            addTextElement(panel, "p", "No GamSkills service fee is due for this job.");
+        }
+    } else if (agreement.status === "refunded") {
+        addTextElement(panel, "p",
+            "The GamSkills fee was waived. GamSkills did not hold the job payment; arrange any refund directly with the other participant.");
+    } else if (agreement.status === "disputed") {
+        addTextElement(panel, "p",
+            "An administrator is reviewing the report. GamSkills does not hold or freeze the direct worker payment.");
+    } else if (agreement.status === "proposed" && role === "worker") {
+        addTextElement(panel, "p", "Waiting for the client to agree to the job price.", "muted-text");
+    }
+    card.append(panel);
+}
+
+function addDirectPaymentReferenceForm(panel, agreementId) {
+    const form = document.createElement("form");
+    form.className = "agreement-form";
+    const label = addTextElement(form, "label", "Mobile-money transaction reference");
+    const reference = document.createElement("input");
+    reference.minLength = 4;
+    reference.maxLength = 120;
+    reference.required = true;
+    label.append(reference);
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.textContent = "I sent payment directly to the worker";
+    const status = addTextElement(form, "p", "", "form-message");
+    form.append(submit);
+    form.addEventListener("submit", async event => {
+        event.preventDefault();
+        setMessage(status, "Recording your direct payment reference...");
+        try {
+            await apiRequest(`/api/agreements/${agreementId}/payment-sent`, {
+                method: "POST",
+                body: JSON.stringify({ paymentReference: reference.value.trim() })
+            });
+            await loadRequests();
+        } catch (error) {
+            setMessage(status, error.message, true);
+        }
+    });
+    panel.append(form);
+}
+
+function addEvidenceUpload(panel, agreementId, kind, label) {
+    const form = document.createElement("form");
+    form.className = "agreement-form";
+    const title = addTextElement(form, "label", label);
+    const file = document.createElement("input");
+    file.type = "file";
+    file.accept = "image/jpeg,image/png,image/webp";
+    file.required = true;
+    title.append(file);
+    const caption = document.createElement("input");
+    caption.type = "text";
+    caption.maxLength = 300;
+    caption.placeholder = "Optional note";
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.textContent = label;
+    const message = addTextElement(form, "p", "", "form-message");
+    form.append(caption, submit);
+    form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (!file.files[0] || file.files[0].size > 4 * 1024 * 1024) {
+            setMessage(message, "Choose a JPEG, PNG, or WebP photo smaller than 4 MB.", true);
+            return;
+        }
+        setMessage(message, "Uploading work photo...");
+        try {
+            await apiRequest(`/api/agreements/${agreementId}/evidence`, {
+                method: "POST",
+                body: JSON.stringify({
+                    kind,
+                    image: bytesToBase64(new Uint8Array(await file.files[0].arrayBuffer())),
+                    caption: caption.value.trim()
+                })
+            });
+            await loadRequests();
+        } catch (error) {
+            setMessage(message, error.message, true);
+        }
+    });
+    panel.append(form);
+}
+
+function addDisputeForm(panel, agreementId) {
+    const form = document.createElement("form");
+    form.className = "agreement-form";
+    const label = addTextElement(form, "label", "Report a problem, payment disagreement, or worker no-show");
+    const reason = document.createElement("textarea");
+    reason.minLength = 5;
+    reason.maxLength = 1000;
+    reason.required = true;
+    label.append(reason);
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.className = "secondary-button";
+    submit.textContent = "Report issue for review";
+    const status = addTextElement(form, "p", "", "form-message");
+    form.append(submit);
+    form.addEventListener("submit", async event => {
+        event.preventDefault();
+        setMessage(status, "Sending issue to support...");
+        try {
+            await apiRequest(`/api/agreements/${agreementId}/dispute`, {
+                method: "POST",
+                body: JSON.stringify({ reason: reason.value.trim() })
+            });
+            await loadRequests();
+        } catch (error) {
+            setMessage(status, error.message, true);
+        }
+    });
+    panel.append(form);
+}
+
+async function loadAgreementEvidence(panel, agreementId) {
+    const gallery = document.createElement("section");
+    gallery.className = "evidence-grid";
+    try {
+        const result = await apiRequest(`/api/agreements/${agreementId}`);
+        for (const photo of result.agreement.evidence) {
+            const figure = document.createElement("figure");
+            const image = document.createElement("img");
+            image.src = photo.imageUrl;
+            image.alt = `${photo.kind} work evidence`;
+            figure.append(image);
+            const caption = document.createElement("figcaption");
+            caption.textContent = `${photo.kind === "before" ? "Before" : "After"}: ${photo.caption || "Work photo"}`;
+            figure.append(caption);
+            gallery.append(figure);
+        }
+        panel.prepend(gallery);
+    } catch (error) {
+        addTextElement(panel, "p", error.message, "error-message");
+    }
+}
+
+async function openConversation(request) {
+    activeConversationId = request.id;
+    document.getElementById("chat-title").textContent = `Chat with ${request.contactName}`;
+    document.getElementById("chat-text").value = "";
+    document.getElementById("chat-dialog").showModal();
+    await loadConversationMessages();
+}
+
+async function loadConversationMessages() {
+    if (!activeConversationId) return;
+    const list = document.getElementById("chat-messages");
+    const message = document.getElementById("chat-message");
+    list.replaceChildren();
+    setMessage(message, "Loading conversation...");
+    try {
+        const result = await apiRequest(`/api/requests/${activeConversationId}/messages`);
+        if (!result.messages.length) addTextElement(list, "p", "Start the conversation.", "muted-text");
+        for (const entry of result.messages) {
+            const bubble = document.createElement("article");
+            bubble.className = `chat-bubble${entry.senderId === activeUser.id ? " own-message" : ""}`;
+            addTextElement(bubble, "strong", entry.senderName);
+            if (entry.message) addTextElement(bubble, "p", entry.message);
+            if (entry.audioUrl && entry.audioMime) {
+                const audio = document.createElement("audio");
+                audio.controls = true;
+                audio.preload = "none";
+                audio.src = entry.audioUrl;
+                bubble.append(audio);
+            }
+            const time = document.createElement("time");
+            time.dateTime = entry.createdAt;
+            time.textContent = new Date(entry.createdAt).toLocaleString();
+            bubble.append(time);
+            list.append(bubble);
+        }
+        list.scrollTop = list.scrollHeight;
+        setMessage(message, "");
+    } catch (error) {
+        setMessage(message, error.message, true);
+    }
+}
+
+function bindChat() {
+    const dialog = document.getElementById("chat-dialog");
+    const form = document.getElementById("chat-form");
+    if (!dialog || !form || form.dataset.bound === "true") return;
+    form.dataset.bound = "true";
+    document.getElementById("close-chat").addEventListener("click", () => dialog.close());
+    document.getElementById("refresh-chat").addEventListener("click", loadConversationMessages);
+    form.addEventListener("submit", async event => {
+        event.preventDefault();
+        const input = document.getElementById("chat-text");
+        const message = document.getElementById("chat-message");
+        setMessage(message, "Sending message...");
+        try {
+            await apiRequest(`/api/requests/${activeConversationId}/messages`, {
+                method: "POST",
+                body: JSON.stringify({ message: input.value.trim() })
+            });
+            input.value = "";
+            await loadConversationMessages();
+            await loadRequests();
+        } catch (error) {
+            setMessage(message, error.message, true);
+        }
+    });
+
+    document.getElementById("record-voice").addEventListener("click", async event => {
+        const button = event.currentTarget;
+        const status = document.getElementById("voice-status");
+        if (activeRecorder?.state === "recording") {
+            activeRecorder.stop();
+            return;
+        }
+        try {
+            if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+                throw new Error("Voice recording is not supported by this browser.");
+            }
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            const preferredTypes = ["audio/webm", "audio/mp4", "audio/ogg"];
+            const mimeType = preferredTypes.find(type => MediaRecorder.isTypeSupported(type));
+            activeRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+            const chunks = [];
+            activeRecorder.addEventListener("dataavailable", recorderEvent => {
+                if (recorderEvent.data.size) chunks.push(recorderEvent.data);
+            });
+            activeRecorder.addEventListener("stop", () => {
+                stream.getTracks().forEach(track => track.stop());
+                recordedVoiceNote = new Blob(chunks, { type: activeRecorder.mimeType || "audio/webm" });
+                document.getElementById("send-voice").hidden = !recordedVoiceNote.size;
+                button.textContent = "Record voice note";
+                setMessage(status, recordedVoiceNote.size > 1.5 * 1024 * 1024
+                    ? "Voice note is too large. Record a shorter note."
+                    : `Voice note ready (${Math.ceil(recordedVoiceNote.size / 1024)} KB).`);
+            }, { once: true });
+            activeRecorder.start();
+            button.textContent = "Stop recording";
+            document.getElementById("send-voice").hidden = true;
+            setMessage(status, "Recording…");
+        } catch (error) {
+            setMessage(status, error.message, true);
+        }
+    });
+
+    document.getElementById("send-voice").addEventListener("click", async () => {
+        const status = document.getElementById("voice-status");
+        if (!recordedVoiceNote || recordedVoiceNote.size > 1.5 * 1024 * 1024) {
+            setMessage(status, "Record a shorter voice note before sending.", true);
+            return;
+        }
+        setMessage(status, "Sending voice note...");
+        try {
+            const audioData = bytesToBase64(new Uint8Array(await recordedVoiceNote.arrayBuffer()));
+            await apiRequest(`/api/requests/${activeConversationId}/messages`, {
+                method: "POST",
+                body: JSON.stringify({ audioData, audioMime: recordedVoiceNote.type || "audio/webm" })
+            });
+            recordedVoiceNote = null;
+            document.getElementById("send-voice").hidden = true;
+            setMessage(status, "");
+            await loadConversationMessages();
+            await loadRequests();
+        } catch (error) {
+            setMessage(status, error.message, true);
+        }
+    });
 }
 
 async function updateRequest(id, status) {
@@ -506,6 +1188,7 @@ async function bindInbox() {
     }
     const title = document.getElementById("inbox-title");
     title.textContent = activeUser.role === "worker" ? "Requests from clients" : "Your requests to workers";
+    bindChat();
     await loadRequests();
 }
 
@@ -676,6 +1359,184 @@ async function reviewCustomerCareSubmission(submissionId) {
     }
 }
 
+async function loadAdminConversations() {
+    const list = document.getElementById("admin-conversation-list");
+    if (!list) return;
+    try {
+        const result = await apiRequest("/api/admin/conversations");
+        list.replaceChildren();
+        if (!result.messages.length) {
+            addTextElement(list, "p", "There are no marketplace messages.", "empty-state");
+            return;
+        }
+        for (const message of result.messages) {
+            const card = document.createElement("article");
+            card.className = "application-card";
+            addTextElement(card, "h3",
+                `Request ${message.requestId} · ${message.clientName} ↔ ${message.workerName}`);
+            addTextElement(card, "p",
+                `${message.senderName} · ${message.requestStatus} · ${new Date(message.createdAt).toLocaleString()}`,
+                "muted-text");
+            if (message.message) addTextElement(card, "p", message.message);
+            if (message.audioUrl && message.audioMime) {
+                const audio = document.createElement("audio");
+                audio.controls = true;
+                audio.preload = "none";
+                audio.src = message.audioUrl;
+                card.append(audio);
+            }
+            list.append(card);
+        }
+    } catch (error) {
+        setMessage(document.getElementById("page-message"), error.message, true);
+    }
+}
+
+async function loadReferrals() {
+    const list = document.getElementById("referral-list");
+    if (!list) return;
+    try {
+        const result = await apiRequest("/api/admin/referrals");
+        list.replaceChildren();
+        if (!result.referrals.length) {
+            addTextElement(list, "p", "No referral links have been created yet.", "empty-state");
+            return;
+        }
+        for (const referral of result.referrals) {
+            const card = document.createElement("article");
+            card.className = "application-card";
+            addTextElement(card, "h3", `${referral.promoterName} · ${referral.code}`);
+            addTextElement(card, "p", `Promoter phone: ${referral.promoterPhone}`);
+            addTextElement(card, "p", `${referral.visits} visits · ${referral.signups} sign-ups`);
+            const link = makeLink(`${window.location.origin}${referral.shareUrl}`,
+                referral.shareUrl);
+            link.className = "referral-link";
+            card.append(link);
+            const copyButton = document.createElement("button");
+            copyButton.type = "button";
+            copyButton.textContent = "Copy referral link";
+            copyButton.addEventListener("click", async () => {
+                try {
+                    await navigator.clipboard.writeText(link.href);
+                    setMessage(document.getElementById("page-message"), "Referral link copied.");
+                } catch (error) {
+                    setMessage(document.getElementById("page-message"),
+                        `Could not copy the link: ${error.message}`, true);
+                }
+            });
+            card.append(copyButton);
+            list.append(card);
+        }
+    } catch (error) {
+        setMessage(document.getElementById("page-message"), error.message, true);
+    }
+}
+
+function bindReferralForm() {
+    const form = document.getElementById("referral-form");
+    if (!form || form.dataset.bound === "true") return;
+    form.dataset.bound = "true";
+    form.addEventListener("submit", async event => {
+        event.preventDefault();
+        const message = form.querySelector(".form-message");
+        const body = Object.fromEntries(new FormData(form).entries());
+        setMessage(message, "Creating a tracked referral link...");
+        try {
+            await apiRequest("/api/admin/referrals", {
+                method: "POST",
+                body: JSON.stringify(body)
+            });
+            form.reset();
+            setMessage(message, "Referral link created.");
+            await loadReferrals();
+        } catch (error) {
+            setMessage(message, error.message, true);
+        }
+    });
+}
+
+async function loadAdminAgreements() {
+    const list = document.getElementById("admin-agreement-list");
+    if (!list) return;
+    try {
+        const result = await apiRequest("/api/admin/agreements");
+        list.replaceChildren();
+        if (!result.agreements.length) {
+            addTextElement(list, "p", "There are no job agreements.", "empty-state");
+            return;
+        }
+        for (const agreement of result.agreements) {
+            const card = document.createElement("article");
+            card.className = "application-card";
+            addTextElement(card, "h3",
+                `D${agreement.amountGmd} · ${agreement.status} · Request ${agreement.requestId}`);
+            addTextElement(card, "p", `${agreement.clientName} ↔ ${agreement.workerName}`);
+            if (agreement.disputeReason) addTextElement(card, "p", `Issue: ${agreement.disputeReason}`);
+            if (agreement.clientPaymentReference) {
+                addTextElement(card, "p", `Client's direct-payment reference: ${agreement.clientPaymentReference}`);
+            }
+            addTextElement(card, "p", agreement.workerPaymentConfirmed
+                ? "Worker confirmed receiving direct payment."
+                : "Worker has not confirmed direct payment.");
+            if (agreement.feeGmd) {
+                addTextElement(card, "p", `GamSkills fee: D${agreement.feeGmd} · ${agreement.feeStatus}`);
+            }
+            if (agreement.status === "disputed") {
+                const actions = document.createElement("div");
+                actions.className = "admin-payment-actions";
+                if (agreement.clientPaymentReference && agreement.workerPaymentConfirmed) {
+                    const complete = document.createElement("button");
+                    complete.type = "button";
+                    complete.textContent = "Resolve as complete; make fee due";
+                    complete.addEventListener("click", async () => {
+                        if (!window.confirm("Mark this directly paid job complete and make the separate GamSkills fee due?")) return;
+                        await resolveAgreement(agreement.id, { resolution: "release" });
+                    });
+                    actions.append(complete);
+                }
+                const waive = document.createElement("button");
+                waive.type = "button";
+                waive.className = "secondary-button";
+                waive.textContent = "Close dispute and waive GamSkills fee";
+                waive.addEventListener("click", async () => {
+                    if (!window.confirm("Close this dispute without charging a GamSkills fee? Any refund must be arranged directly between the participants.")) return;
+                    await resolveAgreement(agreement.id, { resolution: "waive-fee" });
+                });
+                actions.append(waive);
+                card.append(actions);
+            } else if (agreement.feeCheckoutPending && activeUser.adminLevel === "owner") {
+                addTextElement(card, "p",
+                    "Fee checkout creation is incomplete. Verify no fee was charged before resetting it.");
+                agreementButton(card, "Reset fee checkout after review", async () => {
+                    if (!window.confirm("Confirm that no GamSkills fee payment was completed before resetting this checkout.")) return;
+                    await resolveAgreement(agreement.id, { resolution: "retry-fee-checkout" });
+                });
+            }
+            list.append(card);
+        }
+    } catch (error) {
+        setMessage(document.getElementById("page-message"), error.message, true);
+    }
+}
+
+async function resolveAgreement(id, resolution) {
+    try {
+        await apiRequest(`/api/admin/agreements/${id}`, {
+            method: "PATCH",
+            body: JSON.stringify(resolution)
+        });
+        await loadAdminAgreements();
+        setMessage(document.getElementById("page-message"),
+            resolution.resolution === "waive-fee"
+                ? "Dispute closed and GamSkills fee waived. Any job-payment refund is between the participants."
+                : resolution.resolution === "release"
+                    ? "Job marked complete; the separate GamSkills fee is now due."
+                    : "Fee checkout reset after owner review.");
+    } catch (error) {
+        setMessage(document.getElementById("page-message"), error.message, true);
+    }
+}
+
 async function bindAdminPage() {
     if (!document.getElementById("application-list")) return;
     if (!activeUser || activeUser.role !== "admin") {
@@ -687,12 +1548,16 @@ async function bindAdminPage() {
     await Promise.all([
         loadApplications(),
         loadAdminWorkers(),
-        loadCustomerCareSubmissions()
+        loadCustomerCareSubmissions(),
+        loadAdminConversations(),
+        loadAdminAgreements()
     ]);
     if (activeUser.adminLevel === "owner") {
         await loadAdmins();
+        await loadReferrals();
         bindMinorAdminForm();
         bindRecoveryCodeForm();
+        bindReferralForm();
     }
 }
 
@@ -889,11 +1754,27 @@ function bindLogout() {
     }
 }
 
+async function captureReferralVisit() {
+    const code = new URLSearchParams(window.location.search).get("ref")?.trim().toUpperCase();
+    if (!code || !/^[A-Z0-9]{6,16}$/.test(code)) return;
+    sessionStorage.setItem("gamskills-referral-code", code);
+    const visitKey = `gamskills-referral-visited:${code}`;
+    if (sessionStorage.getItem(visitKey)) return;
+    try {
+        await apiRequest(`/api/referrals/${encodeURIComponent(code)}/visit`, { method: "POST" });
+        sessionStorage.setItem(visitKey, "true");
+    } catch (error) {
+        setMessage(document.getElementById("page-message"), error.message, true);
+    }
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
+    void captureReferralVisit();
     bindRegisterForm();
     bindLoginForm();
     bindPasswordResetForm();
     bindContactForm();
+    bindChat();
     bindCustomerCareForm();
     bindAvatarForm();
     bindSearch();
@@ -901,7 +1782,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     try {
         await loadSession();
-        await Promise.all([loadProfile(), bindInbox(), bindAdminPage()]);
+        await Promise.all([loadProfile(), bindInbox(), bindAdminPage(), loadPublicWorkerProfile()]);
     } catch (error) {
         setMessage(document.getElementById("page-message"), error.message, true);
     }

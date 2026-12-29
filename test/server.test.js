@@ -9,9 +9,41 @@ const sharp = require("sharp");
 
 let server;
 let baseUrl;
+const fakeWaveSessions = new Map();
+let fakeWavePaymentSucceeded = false;
+let fakeWaveCheckoutNumber = 0;
 
 before(async () => {
-    server = createAppServer({ databasePath: ":memory:" });
+    server = createAppServer({
+        databasePath: ":memory:",
+        waveApiKey: "test-wave-key",
+        publicSiteUrl: "https://gamskills.test",
+        waveFetch: async (url, options) => {
+            if (options.method === "POST") {
+                const input = JSON.parse(options.body);
+                const id = `checkout-${++fakeWaveCheckoutNumber}`;
+                const session = {
+                    id,
+                    amount: input.amount,
+                    currency: input.currency,
+                    client_reference: input.client_reference,
+                    checkout_status: "open",
+                    payment_status: "processing",
+                    wave_launch_url: `https://pay.wave.com/c/${id}`
+                };
+                fakeWaveSessions.set(id, session);
+                return { ok: true, json: async () => session };
+            }
+            const id = new URL(url).pathname.split("/").pop();
+            const session = fakeWaveSessions.get(id);
+            if (!session) return { ok: false, json: async () => ({}) };
+            if (fakeWavePaymentSucceeded) {
+                session.checkout_status = "complete";
+                session.payment_status = "succeeded";
+            }
+            return { ok: true, json: async () => session };
+        }
+    });
     await new Promise((resolve, reject) => {
         server.once("error", reject);
         server.listen(0, "127.0.0.1", resolve);
@@ -20,6 +52,8 @@ before(async () => {
 });
 
 beforeEach(() => {
+    fakeWaveSessions.clear();
+    fakeWavePaymentSucceeded = false;
     server.database.exec(`
         DELETE FROM customer_care_submissions;
         DELETE FROM contact_requests;
@@ -108,6 +142,16 @@ test("static pages are served without exposing backend files", async () => {
     const passwordReset = await request("/Pages/reset_password.html");
     assert.equal(passwordReset.response.status, 200);
     assert.match(passwordReset.body, /id="password-reset-form"/);
+
+    const betaApp = await request("/beta-app/");
+    assert.equal(betaApp.response.status, 200);
+    assert.match(betaApp.body, /GamSkills Beta/);
+    const betaManifest = await request("/beta-app/manifest.webmanifest");
+    assert.equal(betaManifest.response.status, 200);
+    assert.equal(betaManifest.response.headers.get("content-type"), "application/manifest+json");
+    const betaWorker = await request("/beta-app/sw.js");
+    assert.equal(betaWorker.response.status, 200);
+    assert.equal(betaWorker.response.headers.get("service-worker-allowed"), "/");
 
     const source = await request("/server.js");
     assert.equal(source.response.status, 404);
@@ -610,6 +654,7 @@ test("customer care stores service suggestions and feedback for admin review", a
             category: "missing_service",
             message: "Please add this service."
         })
+
     });
     assert.equal(invalidSuggestion.response.status, 400);
 
@@ -671,4 +716,313 @@ test("customer care stores service suggestions and feedback for admin review", a
     const invalidStatus = await request(`/api/admin/customer-care/${feedback.body.id}`,
         authOptions(ownerCookie, "PATCH", { status: "closed" }));
     assert.equal(invalidStatus.response.status, 400);
+
+
+});
+
+test("worker profiles support a two-photo portfolio, trusted comments, and phone-free public details", async () => {
+    const worker = await register("worker");
+    const client = await register("client");
+    const adminCookie = createAdmin();
+    const approved = await request(`/api/admin/applications/${worker.body.user.id}`,
+        authOptions(adminCookie, "PATCH", {
+            status: "approved",
+            note: "Verified worker and phone.",
+            phoneVerified: true,
+            skillVerified: true
+        }));
+    assert.equal(approved.response.status, 200);
+    const contact = await request("/api/requests", authOptions(client.cookie, "POST", {
+        workerId: worker.body.user.id,
+        message: "Can you tailor a jacket this week?"
+    }));
+    assert.equal(contact.response.status, 201);
+
+    const image = await sharp({
+        create: { width: 8, height: 8, channels: 3, background: "#cc8844" }
+    }).jpeg().toBuffer();
+    const photo = { image: image.toString("base64"), caption: "A repaired jacket." };
+    const firstPhoto = await request("/api/worker-portfolio",
+        authOptions(worker.cookie, "POST", photo));
+    const secondPhoto = await request("/api/worker-portfolio",
+        authOptions(worker.cookie, "POST", { ...photo, caption: "A tailored shirt." }));
+    const thirdPhoto = await request("/api/worker-portfolio",
+        authOptions(worker.cookie, "POST", photo));
+    assert.equal(firstPhoto.response.status, 201);
+    assert.equal(secondPhoto.response.status, 201);
+    assert.equal(thirdPhoto.response.status, 409);
+
+    const publicProfile = await request(`/api/workers/${worker.body.user.id}`);
+    assert.equal(publicProfile.response.status, 200);
+    assert.equal(Object.hasOwn(publicProfile.body.worker, "phone"), false);
+    assert.equal(publicProfile.body.worker.photos.length, 2);
+    assert.match(publicProfile.body.worker.photos[0].imageData, /^[A-Za-z0-9+/]+=*$/);
+
+    const comment = await request(`/api/portfolio/${firstPhoto.body.id}/comments`,
+        authOptions(client.cookie, "POST", { comment: "Great work!" }));
+    assert.equal(comment.response.status, 201);
+    const otherClient = await register("client", { phone: "+2207654322" });
+    const forbiddenComment = await request(`/api/portfolio/${firstPhoto.body.id}/comments`,
+        authOptions(otherClient.cookie, "POST", { comment: "Not allowed yet." }));
+    assert.equal(forbiddenComment.response.status, 403);
+
+    const deleted = await request(`/api/worker-portfolio/${firstPhoto.body.id}`,
+        authOptions(worker.cookie, "DELETE"));
+    assert.equal(deleted.response.status, 200);
+    const afterDelete = await request(`/api/workers/${worker.body.user.id}`);
+    assert.equal(afterDelete.body.worker.photos.length, 1);
+    assert.equal(afterDelete.body.worker.photos[0].caption, "A tailored shirt.");
+});
+
+test("request conversations accept text and voice notes, and only participants or admins can read them", async () => {
+    const worker = await register("worker");
+    const client = await register("client");
+    const adminCookie = createAdmin();
+    await request(`/api/admin/applications/${worker.body.user.id}`,
+        authOptions(adminCookie, "PATCH", {
+            status: "approved",
+            note: "Verified worker and phone.",
+            phoneVerified: true,
+            skillVerified: true
+        }));
+    const created = await request("/api/requests", authOptions(client.cookie, "POST", {
+        workerId: worker.body.user.id,
+        message: "Can you repair a jacket this week?"
+    }));
+    const sentMessage = await request(`/api/requests/${created.body.requestId}/messages`,
+        authOptions(client.cookie, "POST", { message: "What day are you available?" }));
+    assert.equal(sentMessage.response.status, 201);
+    const sentVoice = await request(`/api/requests/${created.body.requestId}/messages`,
+        authOptions(worker.cookie, "POST", { audioData: Buffer.from("voice").toString("base64"), audioMime: "audio/webm" }));
+    assert.equal(sentVoice.response.status, 201);
+
+    const clientMessages = await request(`/api/requests/${created.body.requestId}/messages`,
+        authOptions(client.cookie));
+    assert.equal(clientMessages.body.messages.length, 2);
+    assert.equal(clientMessages.body.messages[0].message, "What day are you available?");
+    assert.equal(clientMessages.body.messages[1].audioMime, "audio/webm");
+    assert.match(clientMessages.body.messages[1].audioUrl, /^\/api\/messages\/\d+\/audio$/);
+    const voiceNote = await request(clientMessages.body.messages[1].audioUrl, authOptions(client.cookie));
+    assert.equal(voiceNote.response.status, 200);
+    assert.equal(voiceNote.response.headers.get("content-type"), "audio/webm");
+    const otherClient = await register("client", { phone: "+2207654322" });
+    const forbidden = await request(`/api/requests/${created.body.requestId}/messages`,
+        authOptions(otherClient.cookie));
+    assert.equal(forbidden.response.status, 404);
+    const forbiddenVoice = await request(clientMessages.body.messages[1].audioUrl,
+        authOptions(otherClient.cookie));
+    assert.equal(forbiddenVoice.response.status, 404);
+    const adminMessages = await request("/api/admin/conversations", authOptions(adminCookie));
+    assert.equal(adminMessages.response.status, 200);
+    assert.equal(adminMessages.body.messages.length, 2);
+    const adminVoice = adminMessages.body.messages.find(message => message.audioMime === "audio/webm");
+    assert.ok(adminVoice.audioUrl);
+    const adminAudio = await request(adminVoice.audioUrl, authOptions(adminCookie));
+    assert.equal(adminAudio.response.status, 200);
+});
+
+test("only a client can leave one rating after a worker closes a request", async () => {
+    const worker = await register("worker");
+    const client = await register("client");
+    const adminCookie = createAdmin();
+    await request(`/api/admin/applications/${worker.body.user.id}`,
+        authOptions(adminCookie, "PATCH", {
+            status: "approved",
+            note: "Verified worker and phone.",
+            phoneVerified: true,
+            skillVerified: true
+        }));
+    const created = await request("/api/requests", authOptions(client.cookie, "POST", {
+        workerId: worker.body.user.id,
+        message: "Can you repair a jacket this week?"
+    }));
+    const earlyRating = await request(`/api/requests/${created.body.requestId}/review`,
+        authOptions(client.cookie, "POST", { rating: 5, feedback: "Good work." }));
+    assert.equal(earlyRating.response.status, 409);
+    await request(`/api/requests/${created.body.requestId}`,
+        authOptions(worker.cookie, "PATCH", { status: "accepted" }));
+    const closed = await request(`/api/requests/${created.body.requestId}`,
+        authOptions(worker.cookie, "PATCH", { status: "closed" }));
+    assert.equal(closed.response.status, 200);
+    const rating = await request(`/api/requests/${created.body.requestId}/review`,
+        authOptions(client.cookie, "POST", { rating: 5, feedback: "Good work." }));
+    assert.equal(rating.response.status, 201);
+    const duplicate = await request(`/api/requests/${created.body.requestId}/review`,
+        authOptions(client.cookie, "POST", { rating: 4, feedback: "Still good." }));
+    assert.equal(duplicate.response.status, 409);
+
+    const profile = await request(`/api/workers/${worker.body.user.id}`);
+    assert.equal(profile.body.worker.averageRating, 5);
+    assert.equal(profile.body.worker.reviewCount, 1);
+    assert.equal(profile.body.worker.reviews[0].feedback, "Good work.");
+});
+
+test("owner referrals count visits and sign-ups and preserve the promoter identity", async () => {
+    const client = await register("client");
+    const adminCookie = createAdmin();
+    const created = await request("/api/admin/referrals", authOptions(adminCookie, "POST", {
+        promoterName: "Awa Promoter",
+        promoterPhone: "+2205550101"
+    }));
+    assert.equal(created.response.status, 201);
+    assert.match(created.body.shareUrl, /ref=/);
+    const visit = await request(`/api/referrals/${created.body.code}/visit`, { method: "POST" });
+    assert.equal(visit.response.status, 200);
+    const signup = await register("client", {
+        phone: "+2207654322",
+        referralCode: created.body.code
+    });
+    assert.equal(signup.response.status, 201);
+
+    const metrics = await request("/api/admin/referrals", authOptions(adminCookie));
+    assert.equal(metrics.response.status, 200);
+    assert.deepEqual({
+        name: metrics.body.referrals[0].promoterName,
+        phone: metrics.body.referrals[0].promoterPhone,
+        visits: metrics.body.referrals[0].visits,
+        signups: metrics.body.referrals[0].signups
+    }, {
+        name: "Awa Promoter",
+        phone: "+2205550101",
+        visits: 1,
+        signups: 1
+    });
+    const forbidden = await request("/api/admin/referrals", authOptions(client.cookie));
+    assert.equal(forbidden.response.status, 403);
+});
+
+test("workers receive direct job payments and clients separately pay the 10% fee after approval", async () => {
+    const worker = await register("worker");
+    const client = await register("client");
+    const adminCookie = createAdmin();
+    await request(`/api/admin/applications/${worker.body.user.id}`,
+        authOptions(adminCookie, "PATCH", {
+            status: "approved",
+            note: "Verified worker and phone.",
+            phoneVerified: true,
+            skillVerified: true
+        }));
+    const createdRequest = await request("/api/requests", authOptions(client.cookie, "POST", {
+        workerId: worker.body.user.id,
+        message: "Please repair my jacket."
+    }));
+    await request(`/api/requests/${createdRequest.body.requestId}`,
+        authOptions(worker.cookie, "PATCH", { status: "accepted" }));
+    const offer = await request(`/api/requests/${createdRequest.body.requestId}/agreement`,
+        authOptions(worker.cookie, "POST", { amountGmd: 1001, scope: "Repair the jacket lining." }));
+    assert.equal(offer.response.status, 201);
+    await request(`/api/agreements/${offer.body.agreementId}/accept`,
+        authOptions(client.cookie, "POST", {}));
+    const agreedDetails = await request(`/api/agreements/${offer.body.agreementId}`,
+        authOptions(client.cookie));
+    assert.equal(agreedDetails.body.agreement.workerPaymentPhone, worker.body.user.phone);
+    const agreedRequest = await request("/api/requests", authOptions(client.cookie));
+    assert.equal(agreedRequest.body.requests[0].workerPaymentPhone, worker.body.user.phone);
+    const started = await request(`/api/agreements/${offer.body.agreementId}/start`,
+        authOptions(worker.cookie, "POST", {}));
+    assert.equal(started.response.status, 200);
+
+    const image = await sharp({
+        create: { width: 8, height: 8, channels: 3, background: "#cc8844" }
+    }).jpeg().toBuffer();
+    const beforePhoto = await request(`/api/agreements/${offer.body.agreementId}/evidence`,
+        authOptions(worker.cookie, "POST", {
+            kind: "before",
+            image: image.toString("base64"),
+            caption: "Before"
+        }));
+    assert.equal(beforePhoto.response.status, 201);
+    const afterPhoto = await request(`/api/agreements/${offer.body.agreementId}/evidence`,
+        authOptions(worker.cookie, "POST", {
+            kind: "after",
+            image: image.toString("base64"),
+            caption: "After"
+        }));
+    assert.equal(afterPhoto.response.status, 201);
+    const submitted = await request(`/api/agreements/${offer.body.agreementId}`, authOptions(client.cookie));
+    assert.equal(submitted.body.agreement.status, "submitted");
+    assert.deepEqual(submitted.body.agreement.evidence.map(photo => photo.kind).sort(), ["after", "before"]);
+    const evidenceImage = await request(submitted.body.agreement.evidence[0].imageUrl, authOptions(client.cookie));
+    assert.equal(evidenceImage.response.status, 200);
+
+    const unconfirmedApproval = await request(`/api/agreements/${offer.body.agreementId}/approve`,
+        authOptions(client.cookie, "POST", {}));
+    assert.equal(unconfirmedApproval.response.status, 409);
+    const earlyConfirmation = await request(`/api/agreements/${offer.body.agreementId}/payment-received`,
+        authOptions(worker.cookie, "POST", {}));
+    assert.equal(earlyConfirmation.response.status, 409);
+    const paymentReport = await request(`/api/agreements/${offer.body.agreementId}/payment-sent`,
+        authOptions(client.cookie, "POST", { paymentReference: "MOMO-REF-1001" }));
+    assert.equal(paymentReport.response.status, 200);
+    const confirmedPayment = await request(`/api/agreements/${offer.body.agreementId}/payment-received`,
+        authOptions(worker.cookie, "POST", {}));
+    assert.equal(confirmedPayment.response.status, 200);
+    const approved = await request(`/api/agreements/${offer.body.agreementId}/approve`,
+        authOptions(client.cookie, "POST", {}));
+    assert.deepEqual({
+        status: approved.body.status,
+        commissionGmd: approved.body.commissionGmd,
+        workerCreditGmd: approved.body.workerCreditGmd
+    }, { status: "released", commissionGmd: 100, workerCreditGmd: 0 });
+    const noWallet = await request("/api/wallet", authOptions(worker.cookie));
+    assert.equal(noWallet.response.status, 404);
+    assert.equal(server.database.prepare(`
+        SELECT COUNT(*) AS count FROM sqlite_master
+        WHERE type = 'table' AND name = 'wallet_ledger'
+    `).get().count, 0);
+
+    const feeCheckout = await request(`/api/agreements/${offer.body.agreementId}/fee-checkout`,
+        authOptions(client.cookie, "POST", {}));
+    assert.equal(feeCheckout.response.status, 200);
+    const feeSessionId = new URL(feeCheckout.body.checkoutUrl).pathname.split("/").pop();
+    const feeSession = fakeWaveSessions.get(feeSessionId);
+    assert.equal(Number(feeSession.amount), 100);
+    assert.equal(feeSession.client_reference, `gamskills-fee-${offer.body.agreementId}`);
+    const unpaidFee = await request(`/api/agreements/${offer.body.agreementId}`, authOptions(client.cookie));
+    assert.equal(unpaidFee.body.agreement.feeStatus, "due");
+    assert.equal(unpaidFee.body.agreement.feePaymentStatus, "processing");
+
+    fakeWavePaymentSucceeded = true;
+    const paidFee = await request(`/api/agreements/${offer.body.agreementId}`, authOptions(client.cookie));
+    assert.equal(paidFee.body.agreement.feeStatus, "paid");
+    assert.equal(paidFee.body.agreement.workerPaymentPhone, null);
+    const noWorkerPhone = await request(`/api/agreements/${offer.body.agreementId}`,
+        authOptions(worker.cookie));
+    assert.equal(noWorkerPhone.body.agreement.workerPaymentPhone, null);
+});
+
+test("disputes can waive the GamSkills fee without claiming to refund direct worker payments", async () => {
+    const worker = await register("worker");
+    const client = await register("client");
+    const adminCookie = createAdmin();
+    await request(`/api/admin/applications/${worker.body.user.id}`,
+        authOptions(adminCookie, "PATCH", {
+            status: "approved",
+            note: "Verified worker and phone.",
+            phoneVerified: true,
+            skillVerified: true
+        }));
+    const createdRequest = await request("/api/requests", authOptions(client.cookie, "POST", {
+        workerId: worker.body.user.id,
+        message: "Please repair my jacket."
+    }));
+    await request(`/api/requests/${createdRequest.body.requestId}`,
+        authOptions(worker.cookie, "PATCH", { status: "accepted" }));
+    const offer = await request(`/api/requests/${createdRequest.body.requestId}/agreement`,
+        authOptions(worker.cookie, "POST", { amountGmd: 1000, scope: "Repair the jacket lining." }));
+    await request(`/api/agreements/${offer.body.agreementId}/accept`,
+        authOptions(client.cookie, "POST", {}));
+    await request(`/api/agreements/${offer.body.agreementId}/start`,
+        authOptions(worker.cookie, "POST", {}));
+    const disputed = await request(`/api/agreements/${offer.body.agreementId}/dispute`,
+        authOptions(client.cookie, "POST", { reason: "The worker did not arrive." }));
+    assert.equal(disputed.response.status, 200);
+    const resolution = await request(`/api/admin/agreements/${offer.body.agreementId}`,
+        authOptions(adminCookie, "PATCH", {
+            resolution: "waive-fee"
+        }));
+    assert.equal(resolution.body.status, "refunded");
+    const agreement = await request(`/api/agreements/${offer.body.agreementId}`, authOptions(client.cookie));
+    assert.equal(agreement.body.agreement.commissionGmd, 0);
+    assert.equal(agreement.body.agreement.feeStatus, "waived");
 });

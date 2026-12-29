@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Worker profile | GamSkills</title>
+    <link rel="stylesheet" href="/colors/index.dev.css">
+    <link rel="stylesheet" href="/colors/messages.css">
+</head>
+<body data-page="worker-profile">
+    <header class="top-bar">
+        <div class="logo-row">
+            <img src="/images/logo.webp" alt="GamSkills" class="logo-img">
+            <div>
+                <div class="logo-text">Gam<span>Skills</span></div>
+                <div class="logo-sub">Worker profile</div>
+            </div>
+        </div>
+    </header>
+    <main class="page-content">
+        <a href="/index.html">← Find another worker</a>
+        <p id="worker-profile-message" class="page-message" role="status" aria-live="polite"></p>
+        <article id="public-worker-profile" class="public-worker-profile"></article>
+    </main>
+    <dialog id="request-dialog" class="request-dialog">
+        <form id="contact-form">
+            <h2>Contact <span id="request-worker-name"></span></h2>
+            <p>Describe the work you need. Your request will appear in your inbox.</p>
+            <input id="request-worker-id" type="hidden">
+            <label for="request-message">Message</label>
+            <textarea id="request-message" rows="5" minlength="5" maxlength="2000" required></textarea>
+            <div class="dialog-actions">
+                <button type="button" id="cancel-request" class="secondary-button">Cancel</button>
+                <button type="submit">Send request</button>
+            </div>
+            <p id="contact-message" role="status"></p>
+        </form>
+    </dialog>
+    <footer class="bottom-bar">
+        <a href="/index.html">🏠<br>Home</a>
+        <a href="/Pages/inbox.html" id="public-profile-inbox" hidden>📨<br>Inbox</a>
+        <button id="logout-button" type="button" hidden>Log out</button>
+    </footer>
+    <script src="/javascript/app.js" defer></script>
+</body>
+</html>

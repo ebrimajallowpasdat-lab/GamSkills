@@ -43,7 +43,7 @@ The owner can add or remove minor admins from the **Minor administrators** secti
 
 The Netlify deployment uses the functions in `netlify/functions` for the API and Supabase Postgres for persistent data. The existing local SQLite database is not copied, changed, or deployed; production starts with an empty database.
 
-1. Create a Supabase project. In its **SQL Editor**, run the complete migration from `supabase/migrations/0001_gamskills.sql`.
+1. Create a Supabase project. In its **SQL Editor**, run the migrations in order: `supabase/migrations/0001_gamskills.sql`, `supabase/migrations/0002_marketplace_features.sql`, then `supabase/migrations/0003_direct_worker_payments.sql`.
 2. Create the first production owner from a terminal in the project folder:
 
    ```powershell
@@ -56,6 +56,14 @@ The Netlify deployment uses the functions in `netlify/functions` for the API and
 5. Open the deployed URL and sign in with the production owner account.
 
 All app data, including password hashes, sessions, worker profiles, photo data, requests, and customer-care messages, is stored in the Supabase project. Supabase tables have row-level security enabled and no public table grants; only the Netlify function uses the service-role key. Profile photo uploads are limited to 4 MB on this deployment to fit the serverless request-size limit.
+
+### Direct job payments
+
+GamSkills does not provide a stored-value wallet or collect the job price. After agreeing to a job, the client pays the worker directly through mobile money. The worker's number is shown only to the client on that active request. After the work is submitted, the client records the transfer reference and the worker confirms receipt. These are participant confirmations, not independent proof from the mobile-money provider.
+
+Once the client approves the completed job, the app calculates the separate GamSkills fee at 10% (rounded down to whole dalasi). Configure `WAVE_API_KEY`, `PUBLIC_SITE_URL`, and optionally `WAVE_CURRENCY` as Netlify environment variables to collect this fee through Wave Checkout. Wave receives only GamSkills' fee, never the worker's job price. If checkout is not configured, the job can still be completed, but the fee cannot be collected in-app.
+
+Disputes pause approval and the GamSkills fee; they cannot freeze a direct worker payment. GamSkills administrators can mediate, mark a confirmed direct-payment job complete, or waive the platform fee. Any return of money already paid to a worker must be arranged directly between the client and worker. Do not promise escrow, guaranteed refunds, or provider-verified worker payments.
 
 ### Password recovery
 
@@ -79,9 +87,28 @@ npm test
 - Approved worker photos are public with their listings. Client photos are private to the client, administrators, and workers who received a request from that client.
 - Worker profile editing, restricted to the signed-in worker; profile edits after rejection return the application to review.
 - Client-to-worker service requests and worker inbox/status updates.
+- Private client/worker conversations with text and short voice notes; administrators can review messages for dispute support, and that review access is disclosed in the inbox.
+- Worker portfolios with up to two work photos, captions, client comments, and public ratings/feedback after a request is closed. Public profiles omit phone numbers.
+- Owner-created tracked referral links with promoter attribution, visit counts, and attributed sign-ups.
+- Non-custodial job payments: clients pay workers directly through mobile money; the app records the client's transaction reference and the worker's confirmation. GamSkills never receives or holds the job price.
+- A separate 10% GamSkills service-fee checkout, due only after the client approves completed work. This fee is GamSkills revenue, not worker money. The worker's full agreed price is paid directly by the client.
+- Disputes pause completion and the GamSkills fee, not the worker's money. An administrator can mark a directly paid job complete or waive the GamSkills fee. Any return of a direct worker payment must be arranged by the client and worker.
 - Server-side authorization restricts admin pages and review actions to provisioned administrators.
 - Customer care contact details and messages are visible only to administrators and are stored for review.
 - No sample accounts or listings are created.
+
+## Installable beta app
+
+The separate `beta-app` folder contains the GamSkills installable web app (PWA). It works on Android and iPhone without an app-store listing: deploy the website over HTTPS, open `/beta-app/`, then use **Install the beta app** on supported Android browsers. On iPhone, open the page in Safari and choose **Share → Add to Home Screen**. The beta uses the existing secure website API and needs an internet connection for account and marketplace features; only its app shell is cached for offline launch. It is not a signed Android APK or a native iOS app.
+
+## Suggested startup launch
+
+1. Start in one town and a few services. Verify worker phone numbers and skills, photograph completed jobs with permission, and personally help the first clients and workers.
+2. Run short interviews after each job. Track completed jobs, repeat clients, worker response time, cancellations, disputes, refunds, and acquisition cost—not just sign-ups.
+3. Explain the payment flow before a job starts: the client pays the worker directly, and GamSkills separately charges its 10% fee only after the client approves the work. Publish a clear cancellation, evidence, dispute, and direct-refund process. The app records both parties' payment confirmations but cannot independently verify a mobile-money transfer.
+4. Ask a qualified Gambian adviser which rules apply to your marketplace and its service-fee collection. Ask Wave about ordinary merchant checkout for GamSkills' own fee only; do not describe this feature as escrow, a wallet, a refund guarantee, or an automatic worker payout.
+5. Keep API credentials only in deployment secrets, never in the PWA. Test that the separate checkout charges only the displayed GamSkills fee. Set up SMS with a provider that supports Gambian numbers, and obtain consent before sending texts.
+6. Begin with a small, manually supported pilot. Make safety, reliable service, transparent pricing, and fast dispute resolution the reason people recommend the marketplace.
 
 ## Deployment notes
 

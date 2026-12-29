@@ -49,6 +49,19 @@
                     <button type="submit">Save worker profile</button>
                     <p class="form-message" role="status" aria-live="polite"></p>
                 </form>
+                <section id="worker-portfolio-section" class="portfolio-section">
+                    <h2>My work photos</h2>
+                    <p>Add up to two photos of your work. Clients can see these photos and their captions on your public profile.</p>
+                    <form id="portfolio-form">
+                        <label for="portfolio-photo">Work photo (JPEG, PNG, or WebP; max 4 MB)</label>
+                        <input id="portfolio-photo" name="photo" type="file" accept="image/jpeg,image/png,image/webp" required>
+                        <label for="portfolio-caption">Caption</label>
+                        <textarea id="portfolio-caption" name="caption" rows="3" maxlength="300"></textarea>
+                        <button type="submit">Add work photo</button>
+                        <p class="form-message" role="status" aria-live="polite"></p>
+                    </form>
+                    <section id="my-portfolio" class="portfolio-grid" aria-label="My work photos"></section>
+                </section>
             </section>
         </section>
     </main>

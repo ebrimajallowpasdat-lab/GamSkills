@@ -1,4 +1,4 @@
-const ROLE_STORAGE_KEY = "gamskills-role";
+/*const ROLE_STORAGE_KEY = "gamskills-role";
 
 function chooseRole(role){
     localStorage.setItem(ROLE_STORAGE_KEY, role);
@@ -9,7 +9,7 @@ function chooseRole(role){
         window.location.href = "/Pages/signup.html";
     }
 }
-
+*/
 document.addEventListener("DOMContentLoaded", function(){
     const rolePopup = document.getElementById("rolepopup");
     const profileLink = document.getElementById("profile-link");

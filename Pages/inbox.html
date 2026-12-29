@@ -19,9 +19,35 @@
     </header>
     <main class="page-content">
         <h1 id="inbox-title">Requests</h1>
+        <p class="muted-text">Messages are private to you and the other participant. GamSkills administrators can review conversations to help resolve service and payment issues.</p>
+        <p class="payment-notice">Pay the worker directly through their mobile-money account. GamSkills never holds the job price. The 10% GamSkills fee is a separate payment due only after the client approves completed work.</p>
         <p id="page-message" class="page-message" role="status" aria-live="polite"></p>
         <section id="request-list" class="request-list" aria-live="polite"></section>
     </main>
+    <dialog id="chat-dialog" class="chat-dialog">
+        <section class="chat-panel">
+            <header class="chat-header">
+                <div>
+                    <h2 id="chat-title">Conversation</h2>
+                    <p>Discuss the job and agree on the details before work starts.</p>
+                </div>
+                <button id="refresh-chat" class="secondary-button" type="button">Refresh</button>
+                <button id="close-chat" class="secondary-button" type="button" aria-label="Close conversation">Close</button>
+            </header>
+            <p id="chat-message" class="page-message" role="status" aria-live="polite"></p>
+            <section id="chat-messages" class="chat-messages" aria-live="polite"></section>
+            <form id="chat-form" class="chat-compose">
+                <label for="chat-text">Message</label>
+                <textarea id="chat-text" rows="2" maxlength="2000" placeholder="Write a message" required></textarea>
+                <div class="chat-actions">
+                    <button id="record-voice" class="secondary-button" type="button">Record voice note</button>
+                    <button id="send-voice" class="secondary-button" type="button" hidden>Send voice note</button>
+                    <button id="send-chat" type="submit">Send message</button>
+                </div>
+                <p id="voice-status" class="muted-text" role="status" aria-live="polite"></p>
+            </form>
+        </section>
+    </dialog>
     <footer class="bottom-bar">
         <a href="/index.html">🏠<br>Home</a>
         <a href="/Pages/profile.html" id="inbox-profile-link" hidden>👤<br><span id="inbox-profile-label">Profile</span></a>
