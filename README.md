@@ -91,7 +91,7 @@ npm test
 - Worker portfolios with up to two work photos, captions, client comments, and public ratings/feedback after a request is closed. Public profiles omit phone numbers.
 - Owner-created tracked referral links with promoter attribution, visit counts, and attributed sign-ups.
 - Non-custodial job payments: clients pay workers directly through mobile money; the app records the client's transaction reference and the worker's confirmation. GamSkills never receives or holds the job price.
-- A separate 10% GamSkills service-fee checkout, due only after the client approves completed work. This fee is GamSkills revenue, not worker money. The worker's full agreed price is paid directly by the client.
+- A separate 2% GamSkills service-fee checkout, due only after the client approves completed work. This fee is GamSkills revenue, not worker money. The worker's full agreed price is paid directly by the client.
 - Disputes pause completion and the GamSkills fee, not the worker's money. An administrator can mark a directly paid job complete or waive the GamSkills fee. Any return of a direct worker payment must be arranged by the client and worker.
 - Server-side authorization restricts admin pages and review actions to provisioned administrators.
 - Customer care contact details and messages are visible only to administrators and are stored for review.
