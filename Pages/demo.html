@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="A preview of GamSkills, a local marketplace for skilled workers.">
+    <meta name="referrer" content="no-referrer">
+    <title>GamSkills marketplace demo</title>
+    <link rel="stylesheet" href="/colors/index.dev.css">
+    <link rel="stylesheet" href="/colors/demo.css">
+</head>
+<body id="demo-top" class="demo-page" hidden>
+    <header class="demo-header">
+        <a class="demo-brand" href="#demo-top" aria-label="Back to top of the GamSkills demo">
+            <span class="demo-brand-mark">G</span>
+            <span>Gam<span class="demo-brand-accent">Skills</span></span>
+        </a>
+        <span class="demo-label">Interactive portfolio demo</span>
+    </header>
+    <main class="demo-main">
+        <section class="demo-hero">
+            <p class="demo-eyebrow">LOCAL SKILLS. REAL OPPORTUNITY.</p>
+            <h1>Find skilled people<br>in your area.</h1>
+            <p class="demo-hero-copy">Discover local services, explore worker profiles, and see how a request starts on GamSkills.</p>
+            <div class="demo-highlights" aria-label="Marketplace features">
+                <span>✓ Verified worker profiles</span>
+                <span>✓ Work photos and reviews</span>
+                <span>✓ In-app requests</span>
+            </div>
+            <div class="demo-hero-decoration" aria-hidden="true">
+                <span class="demo-decoration-dot"></span>
+                <span class="demo-decoration-card">Local talent<br><strong>at your fingertips</strong></span>
+            </div>
+        </section>
+
+        <section class="demo-marketplace" aria-labelledby="demo-marketplace-title">
+            <div class="demo-section-heading">
+                <div>
+                    <p class="demo-eyebrow">THE MARKETPLACE</p>
+                    <h2 id="demo-marketplace-title">Meet local workers</h2>
+                    <p>Try the search or open a profile to explore the demo.</p>
+                </div>
+                <span class="demo-sample-note">Sample profiles · No real requests are sent</span>
+            </div>
+            <form id="demo-search" class="demo-search">
+                <label>
+                    <span>Skill or name</span>
+                    <input id="demo-query" type="search" placeholder="Try tailoring or Awa">
+                </label>
+                <label>
+                    <span>Location</span>
+                    <input id="demo-location" type="search" placeholder="Try Brikama">
+                </label>
+                <button type="submit">Find workers</button>
+            </form>
+            <div class="demo-results-heading">
+                <h3>Featured workers</h3>
+                <p id="demo-result-count" aria-live="polite"></p>
+            </div>
+            <section id="demo-worker-list" class="demo-worker-grid" aria-label="Sample workers"></section>
+        </section>
+        <footer class="demo-footer">
+            <p>This is a portfolio preview using sample information. Messaging and payments are not active.</p>
+            <span>GamSkills · Connecting local skills with opportunity</span>
+        </footer>
+    </main>
+
+    <dialog id="demo-profile-dialog" class="demo-dialog">
+        <article class="demo-dialog-card">
+            <button class="demo-dialog-close" type="button" data-close-dialog aria-label="Close profile">×</button>
+            <div id="demo-profile-content"></div>
+        </article>
+    </dialog>
+    <dialog id="demo-contact-dialog" class="demo-dialog">
+        <form id="demo-contact-form" class="demo-dialog-card">
+            <button class="demo-dialog-close" type="button" data-close-dialog aria-label="Close contact form">×</button>
+            <p class="demo-eyebrow">DEMO INTERACTION</p>
+            <h2>Contact <span id="demo-contact-name"></span></h2>
+            <p>This is a preview only. Your message will not be sent or saved.</p>
+            <label for="demo-contact-message">What work do you need?</label>
+            <textarea id="demo-contact-message" rows="4" minlength="5" maxlength="500" required placeholder="Describe the work you need"></textarea>
+            <button type="submit">Preview request</button>
+            <p id="demo-contact-status" role="status" aria-live="polite"></p>
+        </form>
+    </dialog>
+    <script src="/javascript/demo.js" defer></script>
+</body>
+</html>

@@ -11,6 +11,10 @@
     box-sizing: border-box;
 }
 
+[hidden] {
+    display: none !important;
+}
+
 body {
     min-width: 320px;
     min-height: 100vh;
@@ -72,6 +76,18 @@ h1 {
     cursor: pointer;
 }
 
+.notification-permission {
+    min-height: 40px;
+    padding: 8px 12px;
+    border: 1px solid #d6b43b;
+    border-radius: 10px;
+    background: #fff8dd;
+    color: #172033;
+    font: inherit;
+    font-size: 14px;
+    cursor: pointer;
+}
+
 .status,
 .install-help {
     min-height: 1.5em;
@@ -108,6 +124,25 @@ h1 {
     border-radius: 14px;
     background: #fff4ca;
     font-size: 24px;
+}
+
+.card-indicator {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.app-count {
+    display: inline-grid;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 5px;
+    place-items: center;
+    border-radius: 999px;
+    background: #dc2626;
+    color: white;
+    font-size: 12px;
+    font-weight: 800;
 }
 
 .app-card strong,

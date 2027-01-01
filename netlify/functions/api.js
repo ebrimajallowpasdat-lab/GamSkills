@@ -4,7 +4,6 @@ const crypto = require("node:crypto");
 const { promisify } = require("node:util");
 const { createClient } = require("@supabase/supabase-js");
 const { InvalidImageError, normalizeImage } = require("../../api/media");
-const { WaveApiError, createCheckoutSession, getCheckoutSession } = require("../../api/wave");
 
 const scrypt = promisify(crypto.scrypt);
 const SESSION_COOKIE = "gamskills_session";
@@ -12,7 +11,6 @@ const SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = 32 * 1024;
 const MAX_PROFILE_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_VOICE_NOTE_BYTES = 1.5 * 1024 * 1024;
-const WAVE_CURRENCY = process.env.WAVE_CURRENCY || "GMD";
 
 class HttpError extends Error {
     constructor(status, message) {
@@ -239,10 +237,6 @@ async function releaseAgreement(db, agreementId, expectedStatus) {
     }
     const released = Array.isArray(result) ? result[0] : result;
     if (!released) throw new HttpError(409, "This agreement can no longer release funds.");
-    return {
-        commissionGmd: Number(released.commission_gmd),
-        workerCreditGmd: 0
-    };
 }
 
 function errorResponse(error) {
@@ -264,6 +258,64 @@ async function handleApi(event, pathname, searchParams) {
     }
 
     const db = database();
+    if (pathname === "/api/portfolio-demo/validate" && method === "GET") {
+        const token = searchParams.get("key") || "";
+        if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+            throw new HttpError(404, "This demo link is invalid or has been revoked.");
+        }
+        const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+        const link = await resultOf(db.from("portfolio_demo_links")
+            .select("id")
+            .eq("token_hash", tokenHash)
+            .is("revoked_at", null)
+            .maybeSingle());
+        if (!link) throw new HttpError(404, "This demo link is invalid or has been revoked.");
+        return json(200, { valid: true });
+    }
+
+    if (pathname === "/api/admin/portfolio-demo" && method === "GET") {
+        const user = await requireUser(event);
+        requireAdminLevel(user, "owner");
+        const activeLink = await resultOf(db.from("portfolio_demo_links")
+            .select("created_at")
+            .is("revoked_at", null)
+            .order("created_at", { ascending: false })
+            .limit(1)
+            .maybeSingle());
+        return json(200, {
+            active: Boolean(activeLink),
+            createdAt: activeLink ? new Date(Number(activeLink.created_at)).toISOString() : null
+        });
+    }
+
+    if (pathname === "/api/admin/portfolio-demo" && method === "POST") {
+        const user = await requireUser(event);
+        requireAdminLevel(user, "owner");
+        const token = crypto.randomBytes(32).toString("base64url");
+        const createdAt = Date.now();
+        await resultOf(db.from("portfolio_demo_links")
+            .update({ revoked_at: createdAt })
+            .is("revoked_at", null));
+        await resultOf(db.from("portfolio_demo_links").insert({
+            token_hash: crypto.createHash("sha256").update(token).digest("hex"),
+            created_by: user.id,
+            created_at: createdAt
+        }));
+        return json(201, {
+            shareUrl: `/portfolio-demo?key=${encodeURIComponent(token)}`,
+            createdAt: new Date(createdAt).toISOString()
+        });
+    }
+
+    if (pathname === "/api/admin/portfolio-demo" && method === "DELETE") {
+        const user = await requireUser(event);
+        requireAdminLevel(user, "owner");
+        await resultOf(db.from("portfolio_demo_links")
+            .update({ revoked_at: Date.now() })
+            .is("revoked_at", null));
+        return json(200, { active: false });
+    }
+
     const avatarMatch = pathname.match(/^\/api\/users\/(\d+)\/avatar$/);
     if (avatarMatch && method === "GET") {
         const userId = Number(avatarMatch[1]);
@@ -426,6 +478,69 @@ async function handleApi(event, pathname, searchParams) {
         await resultOf(db.from("sessions").delete().lte("expires_at", Date.now()));
         const user = await loadUser(event);
         return json(200, { user: user ? safeUser(user) : null });
+    }
+
+    if (pathname === "/api/notifications" && method === "GET") {
+        const user = await requireUser(event);
+        const notifications = await resultOf(db.from("notifications")
+            .select("id,destination,title,body,href,created_at,read_at")
+            .eq("user_id", user.id)
+            .order("created_at", { ascending: false })
+            .order("id", { ascending: false })
+            .limit(30));
+        const destinations = ["inbox", "profile", "admin"];
+        const unreadCounts = await Promise.all(destinations.map(async destination => {
+            const { count, error } = await db.from("notifications")
+                .select("id", { count: "exact", head: true })
+                .eq("user_id", user.id)
+                .eq("destination", destination)
+                .is("read_at", null);
+            if (error) throw error;
+            if (count === null) throw new Error("Could not count unread notifications.");
+            return [destination, count];
+        }));
+        const unreadByDestination = Object.fromEntries(unreadCounts);
+        return json(200, {
+            notifications: notifications.map(item => ({
+                id: Number(item.id),
+                destination: item.destination,
+                title: item.title,
+                body: item.body,
+                href: item.href,
+                createdAt: new Date(Number(item.created_at)).toISOString(),
+                read: item.read_at !== null
+            })),
+            unreadCount: unreadCounts.reduce((total, [, count]) => total + count, 0),
+            unreadByDestination
+        });
+    }
+
+    const notificationReadMatch = pathname.match(/^\/api\/notifications\/(\d+)\/read$/);
+    if (notificationReadMatch && method === "POST") {
+        const user = await requireUser(event);
+        const notificationId = Number(notificationReadMatch[1]);
+        const updated = await resultOf(db.from("notifications")
+            .update({ read_at: Date.now() })
+            .eq("id", notificationId)
+            .eq("user_id", user.id)
+            .is("read_at", null)
+            .select("id"));
+        if (!updated.length) {
+            const existing = await resultOf(db.from("notifications")
+                .select("id").eq("id", notificationId).eq("user_id", user.id).maybeSingle());
+            if (!existing) throw new HttpError(404, "Notification not found.");
+        }
+        return json(200, { id: notificationId, read: true });
+    }
+
+    if (pathname === "/api/notifications/read-all" && method === "POST") {
+        const user = await requireUser(event);
+        const updated = await resultOf(db.from("notifications")
+            .update({ read_at: Date.now() })
+            .eq("user_id", user.id)
+            .is("read_at", null)
+            .select("id"));
+        return json(200, { updated: updated.length });
     }
 
     if (pathname === "/api/auth/register" && method === "POST") {
@@ -1046,7 +1161,7 @@ async function handleApi(event, pathname, searchParams) {
                 : [],
             requestIds.length
                 ? resultOf(db.from("work_agreements")
-                    .select("id,request_id,amount_gmd,scope,status,client_payment_reference,worker_payment_confirmed_at,commission_gmd,fee_status,fee_wave_launch_url,dispute_reason")
+                    .select("id,request_id,amount_gmd,scope,status,client_payment_reference,worker_payment_confirmed_at,dispute_reason")
                     .in("request_id", requestIds))
                 : []
         ]);
@@ -1083,12 +1198,9 @@ async function handleApi(event, pathname, searchParams) {
                         id: Number(agreement.id),
                         amountGmd: Number(agreement.amount_gmd),
                         scope: agreement.scope,
-                        status: agreement.status,
+                        status: agreement.status === "refunded" ? "closed" : agreement.status,
                         clientPaymentReference: agreement.client_payment_reference,
                         workerPaymentConfirmed: Boolean(agreement.worker_payment_confirmed_at),
-                        feeGmd: Number(agreement.commission_gmd),
-                        feeStatus: agreement.fee_status,
-                        feeCheckoutUrl: agreement.fee_wave_launch_url,
                         disputeReason: agreement.dispute_reason
                     } : null
                 };
@@ -1189,80 +1301,6 @@ async function handleApi(event, pathname, searchParams) {
         return json(200, { status: "payment-confirmed" });
     }
 
-    const feeCheckoutMatch = pathname.match(/^\/api\/agreements\/(\d+)\/fee-checkout$/);
-    if (feeCheckoutMatch && method === "POST") {
-        const user = await requireUser(event);
-        requireRole(user, "client");
-        const agreement = await resultOf(db.from("work_agreements")
-            .select("id,commission_gmd,status,fee_status,fee_wave_checkout_id,fee_wave_launch_url")
-            .eq("id", Number(feeCheckoutMatch[1]))
-            .eq("client_id", user.id)
-            .maybeSingle());
-        if (!agreement) throw new HttpError(404, "Agreement not found.");
-        if (agreement.status !== "released" || agreement.fee_status !== "due") {
-            throw new HttpError(409, "The GamSkills service fee is not due for this job.");
-        }
-        if (agreement.fee_wave_checkout_id && agreement.fee_wave_launch_url) {
-            return json(200, { checkoutUrl: agreement.fee_wave_launch_url });
-        }
-        if (agreement.fee_wave_checkout_id === "pending") {
-            throw new HttpError(409, "This fee checkout is being verified. Contact support before retrying.");
-        }
-        const apiKey = process.env.WAVE_API_KEY;
-        if (!apiKey) throw new HttpError(503, "GamSkills fee checkout is not configured. The owner must add WAVE_API_KEY in deployment secrets.");
-        if (!/^[A-Z]{3}$/.test(WAVE_CURRENCY)) throw new HttpError(500, "WAVE_CURRENCY must be a three-letter ISO code.");
-        const headers = Object.fromEntries(
-            Object.entries(event.headers || {}).map(([key, value]) => [key.toLowerCase(), value])
-        );
-        const publicUrl = process.env.PUBLIC_SITE_URL ||
-            `${headers["x-forwarded-proto"] || "https"}://${headers["x-forwarded-host"] || headers.host || ""}`;
-        let origin;
-        try {
-            const configuredUrl = new URL(publicUrl);
-            if (!["http:", "https:"].includes(configuredUrl.protocol)) throw new Error("Invalid protocol.");
-            origin = configuredUrl.origin;
-        } catch {
-            throw new HttpError(500, "Set PUBLIC_SITE_URL to the public GamSkills website URL.");
-        }
-        const locked = await resultOf(db.from("work_agreements")
-            .update({ fee_wave_checkout_id: "pending", updated_at: Date.now() })
-            .eq("id", agreement.id)
-            .eq("status", "released")
-            .eq("fee_status", "due")
-            .is("fee_wave_checkout_id", null)
-            .select("id"));
-        if (!locked.length) throw new HttpError(409, "This fee checkout has already changed.");
-        let checkout;
-        try {
-            checkout = await createCheckoutSession(apiKey, {
-                amount: agreement.commission_gmd,
-                currency: WAVE_CURRENCY,
-                clientReference: `gamskills-fee-${agreement.id}`,
-                successUrl: `${origin}/Pages/inbox.html?agreement=${agreement.id}`,
-                errorUrl: `${origin}/Pages/inbox.html?agreement=${agreement.id}&payment=failed`
-            });
-        } catch (error) {
-            if (error instanceof WaveApiError) {
-                await resultOf(db.from("work_agreements")
-                    .update({ fee_wave_checkout_id: null, updated_at: Date.now() })
-                    .eq("id", agreement.id).eq("fee_wave_checkout_id", "pending"));
-                throw new HttpError(502, error.message);
-            }
-            throw error;
-        }
-        const updated = await resultOf(db.from("work_agreements")
-            .update({
-                fee_wave_checkout_id: checkout.id,
-                fee_wave_launch_url: checkout.launchUrl,
-                updated_at: Date.now()
-            })
-            .eq("id", agreement.id)
-            .eq("fee_wave_checkout_id", "pending")
-            .select("id"));
-        if (!updated.length) throw new HttpError(409, "This fee checkout has already changed.");
-        return json(200, { checkoutUrl: checkout.launchUrl });
-    }
-
     const agreementMatch = pathname.match(/^\/api\/agreements\/(\d+)$/);
     if (agreementMatch && method === "GET") {
         const user = await requireUser(event);
@@ -1271,37 +1309,6 @@ async function handleApi(event, pathname, searchParams) {
         if (!agreement || (user.role !== "admin" &&
             user.id !== Number(agreement.client_id) && user.id !== Number(agreement.worker_id))) {
             throw new HttpError(404, "Agreement not found.");
-        }
-        let feePaymentStatus = agreement.fee_status === "paid" ? "succeeded" : null;
-        if (agreement.fee_status === "due" &&
-            agreement.fee_wave_checkout_id &&
-            agreement.fee_wave_checkout_id !== "pending" &&
-            process.env.WAVE_API_KEY) {
-            let checkout;
-            try {
-                checkout = await getCheckoutSession(
-                    process.env.WAVE_API_KEY, agreement.fee_wave_checkout_id);
-            } catch (error) {
-                if (error instanceof WaveApiError) throw new HttpError(502, error.message);
-                throw error;
-            }
-            if (checkout.client_reference !== `gamskills-fee-${agreement.id}` ||
-                String(checkout.amount) !== String(agreement.commission_gmd) ||
-                checkout.currency !== WAVE_CURRENCY) {
-                throw new HttpError(502, "Wave payment details do not match the GamSkills fee.");
-            }
-            feePaymentStatus = checkout.payment_status;
-            if (checkout.checkout_status === "complete" && checkout.payment_status === "succeeded") {
-                const updated = await resultOf(db.from("work_agreements")
-                    .update({
-                        fee_status: "paid",
-                        fee_paid_at: Date.now(),
-                        updated_at: Date.now()
-                    })
-                    .eq("id", agreement.id).eq("status", "released")
-                    .eq("fee_status", "due").select("id"));
-                if (updated.length) agreement.fee_status = "paid";
-            }
         }
         let workerPaymentPhone = null;
         if (user.role === "client" &&
@@ -1319,15 +1326,11 @@ async function handleApi(event, pathname, searchParams) {
                 requestId: Number(agreement.request_id),
                 amountGmd: Number(agreement.amount_gmd),
                 scope: agreement.scope,
-                status: agreement.status,
+                status: agreement.status === "refunded" ? "closed" : agreement.status,
                 disputeReason: agreement.dispute_reason,
                 workerPaymentPhone,
                 clientPaymentReference: agreement.client_payment_reference,
                 workerPaymentConfirmed: Boolean(agreement.worker_payment_confirmed_at),
-                commissionGmd: Number(agreement.commission_gmd),
-                feeStatus: agreement.fee_status,
-                feeCheckoutUrl: agreement.fee_wave_launch_url,
-                feePaymentStatus,
                 evidence: evidence.map(item => ({
                     id: Number(item.id),
                     kind: item.kind,
@@ -1434,8 +1437,8 @@ async function handleApi(event, pathname, searchParams) {
         if (!agreement.client_payment_reference || !agreement.worker_payment_confirmed_at) {
             throw new HttpError(409, "Wait for the worker to confirm they received your direct payment.");
         }
-        const completion = await releaseAgreement(db, Number(agreement.id), "submitted");
-        return json(200, { status: "released", ...completion });
+        await releaseAgreement(db, Number(agreement.id), "submitted");
+        return json(200, { status: "released" });
     }
 
     const agreementDisputeMatch = pathname.match(/^\/api\/agreements\/(\d+)\/dispute$/);
@@ -1458,7 +1461,7 @@ async function handleApi(event, pathname, searchParams) {
         const user = await requireUser(event);
         requireRole(user, "admin");
         const agreements = await resultOf(db.from("work_agreements")
-            .select("id,request_id,client_id,worker_id,amount_gmd,status,dispute_reason,client_payment_reference,worker_payment_confirmed_at,commission_gmd,fee_status,fee_wave_checkout_id,created_at,updated_at")
+            .select("id,request_id,client_id,worker_id,amount_gmd,status,dispute_reason,client_payment_reference,worker_payment_confirmed_at,created_at,updated_at")
             .order("updated_at", { ascending: false }));
         const accountIds = [...new Set(agreements.flatMap(item => [item.client_id, item.worker_id]))];
         const accounts = accountIds.length
@@ -1472,13 +1475,10 @@ async function handleApi(event, pathname, searchParams) {
                 clientName: names.get(Number(item.client_id)),
                 workerName: names.get(Number(item.worker_id)),
                 amountGmd: Number(item.amount_gmd),
-                status: item.status,
+                status: item.status === "refunded" ? "closed" : item.status,
                 disputeReason: item.dispute_reason,
                 clientPaymentReference: item.client_payment_reference,
                 workerPaymentConfirmed: Boolean(item.worker_payment_confirmed_at),
-                feeGmd: Number(item.commission_gmd),
-                feeStatus: item.fee_status,
-                feeCheckoutPending: item.fee_wave_checkout_id === "pending",
                 createdAt: new Date(Number(item.created_at)).toISOString()
             }))
         });
@@ -1490,40 +1490,28 @@ async function handleApi(event, pathname, searchParams) {
         requireRole(user, "admin");
         const body = await parseBody(event);
         const agreementId = Number(adminAgreementMatch[1]);
-        if (body.resolution === "retry-fee-checkout") {
-            requireAdminLevel(user, "owner");
-            const reset = await resultOf(db.from("work_agreements")
-                .update({
-                    fee_wave_checkout_id: null,
-                    fee_wave_launch_url: null,
-                    updated_at: Date.now()
-                })
-                .eq("id", agreementId).eq("status", "released")
-                .eq("fee_status", "due").eq("fee_wave_checkout_id", "pending")
-                .select("id"));
-            if (!reset.length) throw new HttpError(409, "This fee checkout is not available for retry.");
-            return json(200, { feeStatus: "due" });
-        }
         if (body.resolution === "release") {
-            const payout = await releaseAgreement(db, agreementId, "disputed");
-            return json(200, { status: "released", ...payout });
+            await releaseAgreement(db, agreementId, "disputed");
+            return json(200, { status: "released" });
         }
-        if (body.resolution === "waive-fee") {
+        if (body.resolution === "close") {
             const updated = await resultOf(db.from("work_agreements")
                 .update({
                     status: "refunded",
                     commission_gmd: 0,
                     worker_credit_gmd: 0,
                     fee_status: "waived",
+                    fee_wave_checkout_id: null,
+                    fee_wave_launch_url: null,
                     updated_at: Date.now()
                 })
                 .eq("id", agreementId).eq("status", "disputed").select("id,request_id"));
             if (!updated.length) throw new HttpError(409, "This disputed agreement is no longer available.");
             await resultOf(db.from("contact_requests").update({ status: "closed" })
                 .eq("id", Number(updated[0].request_id)));
-            return json(200, { status: "refunded", feeStatus: "waived" });
+            return json(200, { status: "closed" });
         }
-        throw new HttpError(400, "Choose a complete-job fee or waive-fee resolution.");
+        throw new HttpError(400, "Choose a complete-job or close-dispute resolution.");
     }
 
     const messageAudioMatch = pathname.match(/^\/api\/messages\/(\d+)\/audio$/);

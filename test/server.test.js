@@ -2,6 +2,9 @@
 
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { after, before, beforeEach, test } = require("node:test");
 const { createAppServer } = require("../server");
 const { handler: netlifyApiHandler } = require("../netlify/functions/api");
@@ -9,41 +12,12 @@ const sharp = require("sharp");
 
 let server;
 let baseUrl;
-const fakeWaveSessions = new Map();
-let fakeWavePaymentSucceeded = false;
-let fakeWaveCheckoutNumber = 0;
+const testProfileImage = sharp({
+    create: { width: 8, height: 8, channels: 3, background: "#cc8844" }
+}).png().toBuffer();
 
 before(async () => {
-    server = createAppServer({
-        databasePath: ":memory:",
-        waveApiKey: "test-wave-key",
-        publicSiteUrl: "https://gamskills.test",
-        waveFetch: async (url, options) => {
-            if (options.method === "POST") {
-                const input = JSON.parse(options.body);
-                const id = `checkout-${++fakeWaveCheckoutNumber}`;
-                const session = {
-                    id,
-                    amount: input.amount,
-                    currency: input.currency,
-                    client_reference: input.client_reference,
-                    checkout_status: "open",
-                    payment_status: "processing",
-                    wave_launch_url: `https://pay.wave.com/c/${id}`
-                };
-                fakeWaveSessions.set(id, session);
-                return { ok: true, json: async () => session };
-            }
-            const id = new URL(url).pathname.split("/").pop();
-            const session = fakeWaveSessions.get(id);
-            if (!session) return { ok: false, json: async () => ({}) };
-            if (fakeWavePaymentSucceeded) {
-                session.checkout_status = "complete";
-                session.payment_status = "succeeded";
-            }
-            return { ok: true, json: async () => session };
-        }
-    });
+    server = createAppServer({ databasePath: ":memory:" });
     await new Promise((resolve, reject) => {
         server.once("error", reject);
         server.listen(0, "127.0.0.1", resolve);
@@ -52,8 +26,6 @@ before(async () => {
 });
 
 beforeEach(() => {
-    fakeWaveSessions.clear();
-    fakeWavePaymentSucceeded = false;
     server.database.exec(`
         DELETE FROM customer_care_submissions;
         DELETE FROM contact_requests;
@@ -91,7 +63,8 @@ async function register(role, details = {}) {
             skill: "Tailor",
             location: "Brikama",
             description: "Clothing repairs",
-            price: "D200"
+            price: "D200",
+            image: (await testProfileImage).toString("base64")
         } : {}),
         ...details
     };
@@ -142,6 +115,13 @@ test("static pages are served without exposing backend files", async () => {
     const passwordReset = await request("/Pages/reset_password.html");
     assert.equal(passwordReset.response.status, 200);
     assert.match(passwordReset.body, /id="password-reset-form"/);
+    const workerSignup = await request("/Pages/signup.html");
+    assert.equal(workerSignup.response.status, 200);
+    assert.match(workerSignup.body, /<input id="worker-photo"[^>]*required/);
+    const demoPage = await request("/portfolio-demo");
+    assert.equal(demoPage.response.status, 404);
+    const demoSource = await request("/Pages/demo.html");
+    assert.equal(demoSource.response.status, 404);
 
     const betaApp = await request("/beta-app/");
     assert.equal(betaApp.response.status, 200);
@@ -169,6 +149,28 @@ test("Netlify API health route is available through its function path", async ()
     });
     assert.equal(response.statusCode, 200);
     assert.deepEqual(JSON.parse(response.body), { status: "ok" });
+});
+
+test("worker registration requires a valid profile photo and clients do not", async () => {
+    const missingPhoto = await register("worker", { image: undefined });
+    assert.equal(missingPhoto.response.status, 400);
+    assert.equal(missingPhoto.body.error, "A profile photo is required for worker accounts.");
+
+    const invalidPhoto = await register("worker", { image: "not-an-image" });
+    assert.equal(invalidPhoto.response.status, 400);
+
+    const worker = await register("worker");
+    assert.equal(worker.response.status, 201);
+    assert.ok(worker.body.user.avatarUrl);
+    const savedPhoto = server.database.prepare(
+        "SELECT avatar_data, avatar_mime FROM users WHERE id = ?"
+    ).get(worker.body.user.id);
+    assert.ok(savedPhoto.avatar_data);
+    assert.equal(savedPhoto.avatar_mime, "image/jpeg");
+
+    const client = await register("client");
+    assert.equal(client.response.status, 201);
+    assert.equal(client.body.user.avatarUrl, null);
 });
 
 test("workers stay hidden until admin verification and approval", async () => {
@@ -274,6 +276,55 @@ test("workers stay hidden until admin verification and approval", async () => {
     assert.equal(updated.response.status, 200);
     const updatedClientInbox = await request("/api/requests", authOptions(client.cookie));
     assert.equal(updatedClientInbox.body.requests[0].status, "accepted");
+});
+
+test("notifications alert recipients, count by destination, and stay private", async () => {
+    const adminCookie = createAdmin();
+    const worker = await register("worker");
+    const client = await register("client");
+    await request(`/api/admin/applications/${worker.body.user.id}`,
+        authOptions(adminCookie, "PATCH", {
+            status: "approved",
+            note: "Verified worker and phone.",
+            phoneVerified: true,
+            skillVerified: true
+        }));
+
+    const applicationAlerts = await request("/api/notifications", authOptions(worker.cookie));
+    assert.equal(applicationAlerts.body.unreadByDestination.profile, 1);
+    const adminAlerts = await request("/api/notifications", authOptions(adminCookie));
+    assert.equal(adminAlerts.body.unreadByDestination.admin, 1);
+    const clientAlerts = await request("/api/notifications", authOptions(client.cookie));
+    assert.equal(clientAlerts.body.unreadCount, 0);
+
+    const created = await request("/api/requests", authOptions(client.cookie, "POST", {
+        workerId: worker.body.user.id,
+        message: "Can you repair a jacket this week?"
+    }));
+    const newRequestAlerts = await request("/api/notifications", authOptions(worker.cookie));
+    assert.equal(newRequestAlerts.body.unreadByDestination.inbox, 1);
+    assert.equal(newRequestAlerts.body.unreadByDestination.profile, 1);
+    const requestAlert = newRequestAlerts.body.notifications.find(item => item.title === "New work request");
+    assert.ok(requestAlert);
+
+    await request(`/api/requests/${created.body.requestId}/messages`,
+        authOptions(client.cookie, "POST", { message: "Are you available Friday?" }));
+    const messageAlerts = await request("/api/notifications", authOptions(worker.cookie));
+    assert.equal(messageAlerts.body.unreadByDestination.inbox, 2);
+    const messageAlert = messageAlerts.body.notifications.find(item => item.title === "New message");
+    assert.ok(messageAlert);
+
+    const privateRead = await request(`/api/notifications/${requestAlert.id}/read`,
+        authOptions(client.cookie, "POST", {}));
+    assert.equal(privateRead.response.status, 404);
+    const markedRead = await request(`/api/notifications/${requestAlert.id}/read`,
+        authOptions(worker.cookie, "POST", {}));
+    assert.equal(markedRead.response.status, 200);
+    const readAll = await request("/api/notifications/read-all",
+        authOptions(worker.cookie, "POST", {}));
+    assert.equal(readAll.body.updated, 2);
+    const cleared = await request("/api/notifications", authOptions(worker.cookie));
+    assert.equal(cleared.body.unreadCount, 0);
 });
 
 test("login, profile updates, resubmission, duplicate registration, and logout work", async () => {
@@ -891,7 +942,98 @@ test("owner referrals count visits and sign-ups and preserve the promoter identi
     assert.equal(forbidden.response.status, 403);
 });
 
-test("workers receive direct job payments and clients separately pay the 10% fee after approval", async () => {
+test("owner admins can create, replace, and revoke shareable portfolio demo links", async () => {
+    const anonymousStatus = await request("/api/admin/portfolio-demo");
+    assert.equal(anonymousStatus.response.status, 401);
+    const client = await register("client");
+    const clientStatus = await request("/api/admin/portfolio-demo", authOptions(client.cookie));
+    assert.equal(clientStatus.response.status, 403);
+
+    const ownerCookie = createAdmin();
+    const initialStatus = await request("/api/admin/portfolio-demo", authOptions(ownerCookie));
+    assert.equal(initialStatus.response.status, 200);
+    assert.equal(initialStatus.body.active, false);
+    const directPage = await request("/Pages/demo.html");
+    assert.equal(directPage.response.status, 404);
+    const encodedDirectPage = await request("/Pages/%64emo.html");
+    assert.equal(encodedDirectPage.response.status, 404);
+    const invalidLink = await request("/portfolio-demo?key=invalid");
+    assert.equal(invalidLink.response.status, 404);
+
+    const firstLink = await request("/api/admin/portfolio-demo",
+        authOptions(ownerCookie, "POST", {}));
+    assert.equal(firstLink.response.status, 201);
+    assert.match(firstLink.body.shareUrl, /^\/portfolio-demo\?key=[A-Za-z0-9_-]{43}$/);
+    const validation = await request(`/api/portfolio-demo/validate${firstLink.body.shareUrl.slice("/portfolio-demo".length)}`);
+    assert.equal(validation.response.status, 200);
+    assert.equal(validation.body.valid, true);
+    const firstDemo = await request(firstLink.body.shareUrl);
+    assert.equal(firstDemo.response.status, 200);
+    assert.match(firstDemo.body, /Find skilled people/);
+    assert.match(firstDemo.body, /<body id="demo-top" class="demo-page" hidden>/);
+    assert.equal(firstDemo.response.headers.get("cache-control"), "no-store");
+    assert.equal(firstDemo.response.headers.get("referrer-policy"), "no-referrer");
+
+    const secondLink = await request("/api/admin/portfolio-demo",
+        authOptions(ownerCookie, "POST", {}));
+    assert.equal(secondLink.response.status, 201);
+    assert.equal((await request(firstLink.body.shareUrl)).response.status, 404);
+    assert.equal((await request(secondLink.body.shareUrl)).response.status, 200);
+
+    const revoked = await request("/api/admin/portfolio-demo",
+        authOptions(ownerCookie, "DELETE"));
+    assert.equal(revoked.response.status, 200);
+    assert.equal((await request(secondLink.body.shareUrl)).response.status, 404);
+    const revokedValidation = await request(
+        `/api/portfolio-demo/validate${secondLink.body.shareUrl.slice("/portfolio-demo".length)}`);
+    assert.equal(revokedValidation.response.status, 404);
+    const finalStatus = await request("/api/admin/portfolio-demo", authOptions(ownerCookie));
+    assert.equal(finalStatus.body.active, false);
+});
+
+test("startup waives legacy unpaid fees and removes saved checkout links", () => {
+    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "gamskills-no-platform-fees-"));
+    const databasePath = path.join(tempDirectory, "legacy.sqlite");
+    let app;
+    try {
+        app = createAppServer({ databasePath });
+        const client = app.database.prepare(`
+            INSERT INTO users (name, phone, password_salt, password_hash, role, created_at)
+            VALUES ('Client', '+2205550111', 'salt', 'hash', 'client', ?)
+        `).run(Date.now());
+        const worker = app.database.prepare(`
+            INSERT INTO users (name, phone, password_salt, password_hash, role, created_at)
+            VALUES ('Worker', '+2205550112', 'salt', 'hash', 'worker', ?)
+        `).run(Date.now());
+        const requestId = app.database.prepare(`
+            INSERT INTO contact_requests (client_id, worker_id, message, created_at)
+            VALUES (?, ?, 'Legacy agreement', ?)
+        `).run(client.lastInsertRowid, worker.lastInsertRowid, Date.now()).lastInsertRowid;
+        app.database.prepare(`
+            INSERT INTO work_agreements (
+                request_id, client_id, worker_id, amount_gmd, scope, status,
+                fee_status, fee_wave_checkout_id, fee_wave_launch_url, commission_gmd,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, 1000, 'Legacy job', 'released', 'due',
+                'old-checkout', 'https://pay.example/old', 100, ?, ?)
+        `).run(requestId, client.lastInsertRowid, worker.lastInsertRowid, Date.now(), Date.now());
+        app.database.close();
+        app = createAppServer({ databasePath });
+        const legacyAgreement = app.database.prepare(`
+            SELECT fee_status, fee_wave_checkout_id, fee_wave_launch_url, commission_gmd
+            FROM work_agreements WHERE request_id = ?
+        `).get(requestId);
+        assert.equal(legacyAgreement.fee_status, "waived");
+        assert.equal(legacyAgreement.fee_wave_checkout_id, null);
+        assert.equal(legacyAgreement.fee_wave_launch_url, null);
+        assert.equal(legacyAgreement.commission_gmd, 0);
+    } finally {
+        if (app) app.database.close();
+        fs.rmSync(tempDirectory, { recursive: true, force: true });
+    }
+});
+
+test("workers receive the full direct job payment and GamSkills charges no platform fee", async () => {
     const worker = await register("worker");
     const client = await register("client");
     const adminCookie = createAdmin();
@@ -959,11 +1101,21 @@ test("workers receive direct job payments and clients separately pay the 10% fee
     assert.equal(confirmedPayment.response.status, 200);
     const approved = await request(`/api/agreements/${offer.body.agreementId}/approve`,
         authOptions(client.cookie, "POST", {}));
-    assert.deepEqual({
-        status: approved.body.status,
-        commissionGmd: approved.body.commissionGmd,
-        workerCreditGmd: approved.body.workerCreditGmd
-    }, { status: "released", commissionGmd: 100, workerCreditGmd: 0 });
+    assert.deepEqual(approved.body, { status: "released" });
+    const completedAgreement = await request(`/api/agreements/${offer.body.agreementId}`,
+        authOptions(client.cookie));
+    assert.equal(completedAgreement.body.agreement.status, "released");
+    assert.equal(completedAgreement.body.agreement.amountGmd, 1001);
+    assert.equal(Object.hasOwn(completedAgreement.body.agreement, "commissionGmd"), false);
+    assert.equal(Object.hasOwn(completedAgreement.body.agreement, "feeStatus"), false);
+    const storedAgreement = server.database.prepare(`
+        SELECT commission_gmd, fee_status FROM work_agreements WHERE id = ?
+    `).get(offer.body.agreementId);
+    assert.equal(storedAgreement.commission_gmd, 0);
+    assert.equal(storedAgreement.fee_status, "not_due");
+    const adminAgreements = await request("/api/admin/agreements", authOptions(adminCookie));
+    assert.equal(Object.hasOwn(adminAgreements.body.agreements[0], "feeGmd"), false);
+    assert.equal(Object.hasOwn(adminAgreements.body.agreements[0], "feeStatus"), false);
     const noWallet = await request("/api/wallet", authOptions(worker.cookie));
     assert.equal(noWallet.response.status, 404);
     assert.equal(server.database.prepare(`
@@ -973,25 +1125,13 @@ test("workers receive direct job payments and clients separately pay the 10% fee
 
     const feeCheckout = await request(`/api/agreements/${offer.body.agreementId}/fee-checkout`,
         authOptions(client.cookie, "POST", {}));
-    assert.equal(feeCheckout.response.status, 200);
-    const feeSessionId = new URL(feeCheckout.body.checkoutUrl).pathname.split("/").pop();
-    const feeSession = fakeWaveSessions.get(feeSessionId);
-    assert.equal(Number(feeSession.amount), 100);
-    assert.equal(feeSession.client_reference, `gamskills-fee-${offer.body.agreementId}`);
-    const unpaidFee = await request(`/api/agreements/${offer.body.agreementId}`, authOptions(client.cookie));
-    assert.equal(unpaidFee.body.agreement.feeStatus, "due");
-    assert.equal(unpaidFee.body.agreement.feePaymentStatus, "processing");
-
-    fakeWavePaymentSucceeded = true;
-    const paidFee = await request(`/api/agreements/${offer.body.agreementId}`, authOptions(client.cookie));
-    assert.equal(paidFee.body.agreement.feeStatus, "paid");
-    assert.equal(paidFee.body.agreement.workerPaymentPhone, null);
+    assert.equal(feeCheckout.response.status, 404);
     const noWorkerPhone = await request(`/api/agreements/${offer.body.agreementId}`,
         authOptions(worker.cookie));
     assert.equal(noWorkerPhone.body.agreement.workerPaymentPhone, null);
 });
 
-test("disputes can waive the GamSkills fee without claiming to refund direct worker payments", async () => {
+test("admins can close disputes without implying a job-payment refund", async () => {
     const worker = await register("worker");
     const client = await register("client");
     const adminCookie = createAdmin();
@@ -1019,10 +1159,13 @@ test("disputes can waive the GamSkills fee without claiming to refund direct wor
     assert.equal(disputed.response.status, 200);
     const resolution = await request(`/api/admin/agreements/${offer.body.agreementId}`,
         authOptions(adminCookie, "PATCH", {
-            resolution: "waive-fee"
+            resolution: "close"
         }));
-    assert.equal(resolution.body.status, "refunded");
+    assert.equal(resolution.body.status, "closed");
     const agreement = await request(`/api/agreements/${offer.body.agreementId}`, authOptions(client.cookie));
-    assert.equal(agreement.body.agreement.commissionGmd, 0);
-    assert.equal(agreement.body.agreement.feeStatus, "waived");
+    assert.equal(agreement.body.agreement.status, "closed");
+    assert.equal(Object.hasOwn(agreement.body.agreement, "commissionGmd"), false);
+    assert.equal(Object.hasOwn(agreement.body.agreement, "feeStatus"), false);
+    const requestList = await request("/api/requests", authOptions(client.cookie));
+    assert.equal(requestList.body.requests[0].agreement.status, "closed");
 });

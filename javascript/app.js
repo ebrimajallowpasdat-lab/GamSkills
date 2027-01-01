@@ -4,6 +4,10 @@ let activeUser = null;
 let activeConversationId = null;
 let activeRecorder = null;
 let recordedVoiceNote = null;
+let seenNotificationIds = null;
+let notificationToastTimer = null;
+let notificationElements = null;
+let notificationLoading = false;
 
 async function apiRequest(url, options = {}) {
     const headers = new Headers(options.headers || {});
@@ -309,6 +313,224 @@ async function loadSession() {
         if (adminLink) adminLink.hidden = true;
         if (inboxAdminLink) inboxAdminLink.hidden = true;
     }
+    if (activeUser) setupNotificationCenter();
+}
+
+function setCountBadge(badge, count, label) {
+    const visible = count > 0;
+    badge.hidden = !visible;
+    badge.textContent = count > 99 ? "99+" : String(count);
+    badge.setAttribute("aria-label", `${count} unread ${label}`);
+}
+
+function addNavigationCountBadges() {
+    const links = [
+        { selector: "#inbox-link, #profile-inbox-link", destination: "inbox" },
+        { selector: "#admin-link, #inbox-admin-link", destination: "admin" },
+        { selector: "#profile-link, #inbox-profile-link", destination: "profile" }
+    ];
+    for (const { selector, destination } of links) {
+        for (const link of document.querySelectorAll(selector)) {
+            const badge = document.createElement("span");
+            badge.className = "nav-count";
+            badge.dataset.notificationDestination = destination;
+            badge.hidden = true;
+            link.append(badge);
+        }
+    }
+}
+
+function setupNotificationCenter() {
+    const footer = document.querySelector(".bottom-bar");
+    if (!footer || notificationElements) return;
+    addNavigationCountBadges();
+
+    const center = document.createElement("div");
+    center.className = "notification-center";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "notification-button";
+    button.setAttribute("aria-expanded", "false");
+    const bell = document.createElement("span");
+    bell.textContent = "🔔";
+    const label = document.createElement("span");
+    label.textContent = "Alerts";
+    const countBadge = document.createElement("span");
+    countBadge.className = "notification-count";
+    countBadge.hidden = true;
+    button.append(bell, document.createElement("br"), label, countBadge);
+
+    const panel = document.createElement("section");
+    panel.className = "notification-panel";
+    panel.hidden = true;
+    panel.setAttribute("aria-label", "Notifications");
+    const header = document.createElement("div");
+    header.className = "notification-panel-header";
+    addTextElement(header, "h2", "Notifications");
+    const markAllButton = document.createElement("button");
+    markAllButton.type = "button";
+    markAllButton.textContent = "Mark all read";
+    markAllButton.hidden = true;
+    header.append(markAllButton);
+    const actions = document.createElement("div");
+    actions.className = "notification-actions";
+    const browserAlertsButton = document.createElement("button");
+    browserAlertsButton.type = "button";
+    const notificationPermissionAvailable = "Notification" in window && window.isSecureContext;
+    browserAlertsButton.hidden = !notificationPermissionAvailable;
+    const notificationStatus = addTextElement(panel, "p", "", "muted-text");
+    const items = document.createElement("div");
+    items.className = "notification-items";
+    panel.append(header, actions, notificationStatus, items);
+    actions.append(browserAlertsButton);
+    center.append(button, panel);
+    footer.append(center);
+
+    notificationElements = { button, panel, countBadge, markAllButton, browserAlertsButton, notificationStatus, items };
+
+    function updateBrowserAlertsButton() {
+        if (!notificationPermissionAvailable) return;
+        if (Notification.permission === "granted") {
+            browserAlertsButton.textContent = "Browser alerts enabled";
+            browserAlertsButton.disabled = true;
+        } else if (Notification.permission === "denied") {
+            browserAlertsButton.textContent = "Browser alerts blocked in settings";
+            browserAlertsButton.disabled = true;
+        } else {
+            browserAlertsButton.textContent = "Enable browser alerts";
+            browserAlertsButton.disabled = false;
+        }
+    }
+    updateBrowserAlertsButton();
+
+    button.addEventListener("click", () => {
+        panel.hidden = !panel.hidden;
+        button.setAttribute("aria-expanded", String(!panel.hidden));
+        if (!panel.hidden) void loadNotifications();
+    });
+    markAllButton.addEventListener("click", async () => {
+        try {
+            await apiRequest("/api/notifications/read-all", { method: "POST", body: "{}" });
+            await loadNotifications();
+        } catch (error) {
+            setMessage(notificationStatus, error.message, true);
+        }
+    });
+    browserAlertsButton.addEventListener("click", async () => {
+        try {
+            const permission = await Notification.requestPermission();
+            updateBrowserAlertsButton();
+            setMessage(notificationStatus, permission === "granted"
+                ? "Browser alerts are enabled while GamSkills is open."
+                : "Browser alerts were not enabled. In-app alerts will still appear.");
+        } catch (error) {
+            setMessage(notificationStatus, error.message, true);
+        }
+    });
+    document.addEventListener("click", event => {
+        if (!center.contains(event.target) && !panel.hidden) {
+            panel.hidden = true;
+            button.setAttribute("aria-expanded", "false");
+        }
+    });
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) void loadNotifications();
+    });
+    window.addEventListener("focus", () => void loadNotifications());
+    void loadNotifications();
+    window.setInterval(() => void loadNotifications(), 15000);
+}
+
+function showNotificationAlert(notification) {
+    if (!notificationElements) return;
+    const toast = document.createElement("div");
+    toast.className = "notification-toast";
+    toast.setAttribute("role", "status");
+    toast.setAttribute("aria-live", "polite");
+    addTextElement(toast, "strong", notification.title);
+    addTextElement(toast, "p", notification.body);
+    document.body.append(toast);
+    if (notificationToastTimer) window.clearTimeout(notificationToastTimer);
+    notificationToastTimer = window.setTimeout(() => toast.remove(), 6000);
+
+    if (document.hidden && "Notification" in window && Notification.permission === "granted") {
+        const alert = new Notification(notification.title, { body: notification.body });
+        alert.onclick = () => {
+            window.focus();
+            window.location.assign(notification.href);
+        };
+    }
+}
+
+function renderNotifications(result) {
+    if (!notificationElements) return;
+    const { notifications, unreadCount, unreadByDestination } = result;
+    const { countBadge, markAllButton, items } = notificationElements;
+    const newUnreadNotifications = seenNotificationIds
+        ? notifications.filter(item => !seenNotificationIds.has(item.id) && !item.read)
+        : [];
+    setCountBadge(countBadge, unreadCount, "notifications");
+    markAllButton.hidden = unreadCount === 0;
+    for (const badge of document.querySelectorAll(".nav-count")) {
+        setCountBadge(badge, unreadByDestination[badge.dataset.notificationDestination] || 0,
+            badge.dataset.notificationDestination === "admin" ? "admin alerts" : "alerts");
+    }
+
+    items.replaceChildren();
+    if (!notifications.length) {
+        addTextElement(items, "p", "You have no notifications yet.", "empty-state");
+    }
+    const currentIds = new Set();
+    for (const notification of notifications) {
+        currentIds.add(notification.id);
+        const target = new URL(notification.href, window.location.origin);
+        if (target.origin !== window.location.origin) {
+            throw new Error("A notification has an invalid destination.");
+        }
+        const link = document.createElement("a");
+        link.className = `notification-item${notification.read ? "" : " unread"}`;
+        link.href = `${target.pathname}${target.search}${target.hash}`;
+        addTextElement(link, "strong", notification.title);
+        addTextElement(link, "span", notification.body);
+        const time = document.createElement("time");
+        time.dateTime = notification.createdAt;
+        time.textContent = new Date(notification.createdAt).toLocaleString();
+        link.append(time);
+        if (!notification.read) {
+            link.addEventListener("click", async event => {
+                event.preventDefault();
+                try {
+                    await apiRequest(`/api/notifications/${notification.id}/read`, {
+                        method: "POST",
+                        body: "{}"
+                    });
+                    await loadNotifications();
+                    window.location.assign(link.href);
+                } catch (error) {
+                    setMessage(notificationElements.notificationStatus, error.message, true);
+                }
+            });
+        }
+        items.append(link);
+    }
+    if (newUnreadNotifications.length) showNotificationAlert(newUnreadNotifications[0]);
+    seenNotificationIds = currentIds;
+}
+
+async function loadNotifications() {
+    if (!notificationElements || !activeUser || notificationLoading) return;
+    notificationLoading = true;
+    try {
+        const result = await apiRequest("/api/notifications");
+        renderNotifications(result);
+        if (!notificationElements.notificationStatus.classList.contains("error-message")) {
+            setMessage(notificationElements.notificationStatus, "");
+        }
+    } catch (error) {
+        setMessage(notificationElements.notificationStatus, error.message, true);
+    } finally {
+        notificationLoading = false;
+    }
 }
 
 function bindRegisterForm() {
@@ -324,13 +546,25 @@ function bindRegisterForm() {
             setMessage(message, "The passwords do not match.", true);
             return;
         }
+        const photoInput = form.querySelector('input[name="photo"]');
+        const photo = photoInput?.files[0];
+        if (form.dataset.role === "worker" &&
+            (!photo || !["image/jpeg", "image/png", "image/webp"].includes(photo.type) ||
+                photo.size > 4 * 1024 * 1024)) {
+            setMessage(message, "Choose a JPEG, PNG, or WebP profile photo smaller than 4 MB.", true);
+            return;
+        }
         const body = Object.fromEntries(fields.entries());
         delete body.confirmPassword;
+        delete body.photo;
         body.role = form.dataset.role;
         const referralCode = sessionStorage.getItem("gamskills-referral-code");
         if (referralCode) body.referralCode = referralCode;
         setMessage(message, "Creating your account...");
         try {
+            if (photo) {
+                body.image = bytesToBase64(new Uint8Array(await photo.arrayBuffer()));
+            }
             await apiRequest("/api/auth/register", {
                 method: "POST",
                 body: JSON.stringify(body)
@@ -813,7 +1047,7 @@ function renderAgreementControls(card, request, role) {
         }
         if (agreement.workerPaymentConfirmed) {
             agreementButton(panel, "Approve completed work", async () => {
-                if (!window.confirm("Confirm the completed job? The worker keeps the direct payment; a separate 2% GamSkills fee will then be due.")) return;
+                if (!window.confirm("Confirm the completed job? The worker keeps the full agreed price paid directly.")) return;
                 try {
                     await apiRequest(`/api/agreements/${agreement.id}/approve`, { method: "POST", body: "{}" });
                     await loadRequests();
@@ -845,44 +1079,10 @@ function renderAgreementControls(card, request, role) {
         addDisputeForm(panel, agreement.id);
     } else if (agreement.status === "released") {
         addTextElement(panel, "p",
-            "Work approved. The worker receives the full agreed job price directly; GamSkills did not hold or split that payment.");
-        if (role === "client" && agreement.feeStatus === "due") {
-            addTextElement(panel, "p", `Separate GamSkills service fee due: D${agreement.feeGmd}.`);
-            if (agreement.feeCheckoutUrl) {
-                panel.append(makeLink("Continue to GamSkills fee checkout", agreement.feeCheckoutUrl));
-            }
-            agreementButton(panel, `Pay GamSkills service fee · D${agreement.feeGmd}`, async () => {
-                try {
-                    const checkout = await apiRequest(`/api/agreements/${agreement.id}/fee-checkout`, {
-                        method: "POST",
-                        body: "{}"
-                    });
-                    window.location.assign(checkout.checkoutUrl);
-                } catch (error) {
-                    setMessage(document.getElementById("page-message"), error.message, true);
-                }
-            });
-            agreementButton(panel, "Check GamSkills fee status", async () => {
-                try {
-                    const result = await apiRequest(`/api/agreements/${agreement.id}`);
-                    setMessage(document.getElementById("page-message"),
-                        result.agreement.feeStatus === "paid"
-                            ? "GamSkills fee payment confirmed."
-                            : "The separate GamSkills fee is not confirmed yet.",
-                        result.agreement.feeStatus !== "paid");
-                    await loadRequests();
-                } catch (error) {
-                    setMessage(document.getElementById("page-message"), error.message, true);
-                }
-            }, "secondary-button");
-        } else if (agreement.feeStatus === "paid") {
-            addTextElement(panel, "p", "The separate GamSkills service fee is paid.");
-        } else {
-            addTextElement(panel, "p", "No GamSkills service fee is due for this job.");
-        }
-    } else if (agreement.status === "refunded") {
+            "Work approved. The worker receives the full agreed job price directly. GamSkills does not charge a platform fee.");
+    } else if (agreement.status === "closed") {
         addTextElement(panel, "p",
-            "The GamSkills fee was waived. GamSkills did not hold the job payment; arrange any refund directly with the other participant.");
+            "This dispute was closed without changing the direct payment. Arrange any refund directly with the other participant.");
     } else if (agreement.status === "disputed") {
         addTextElement(panel, "p",
             "An administrator is reviewing the report. GamSkills does not hold or freeze the direct worker payment.");
@@ -1455,6 +1655,90 @@ function bindReferralForm() {
     });
 }
 
+async function loadPortfolioDemoAccess() {
+    const status = document.getElementById("portfolio-demo-status");
+    const section = document.getElementById("portfolio-demo-access");
+    if (!status || !section) return;
+    try {
+        const result = await apiRequest("/api/admin/portfolio-demo");
+        section.dataset.active = String(result.active);
+        status.classList.remove("error-message");
+        status.textContent = result.active
+            ? `A demo link is active${result.createdAt ? ` (created ${new Date(result.createdAt).toLocaleString()})` : ""}. Its secret is shown only when you create it.`
+            : "No demo link is currently active.";
+        document.getElementById("create-portfolio-demo-link").textContent =
+            result.active ? "Replace active link" : "Create share link";
+        document.getElementById("create-portfolio-demo-link").disabled = false;
+        document.getElementById("revoke-portfolio-demo-link").hidden = !result.active;
+        document.getElementById("revoke-portfolio-demo-link").disabled = !result.active;
+        document.getElementById("portfolio-demo-link-result").hidden = true;
+    } catch (error) {
+        setMessage(status, error.message, true);
+    }
+}
+
+function bindPortfolioDemoAccess() {
+    const section = document.getElementById("portfolio-demo-access");
+    if (!section || section.dataset.bound === "true") return;
+    section.dataset.bound = "true";
+    const status = document.getElementById("portfolio-demo-status");
+    const createButton = document.getElementById("create-portfolio-demo-link");
+    const revokeButton = document.getElementById("revoke-portfolio-demo-link");
+    const resultPanel = document.getElementById("portfolio-demo-link-result");
+    const linkInput = document.getElementById("portfolio-demo-link");
+    const openLink = document.getElementById("open-portfolio-demo-link");
+
+    createButton.addEventListener("click", async () => {
+        if (section.dataset.active === "true" &&
+            !window.confirm("Creating a new link will revoke the current shared demo link. Continue?")) return;
+        createButton.disabled = true;
+        setMessage(status, "Creating a secure demo link...");
+        try {
+            const result = await apiRequest("/api/admin/portfolio-demo", {
+                method: "POST",
+                body: "{}"
+            });
+            const shareUrl = new URL(result.shareUrl, window.location.origin).href;
+            linkInput.value = shareUrl;
+            openLink.href = shareUrl;
+            resultPanel.hidden = false;
+            section.dataset.active = "true";
+            revokeButton.hidden = false;
+            revokeButton.disabled = false;
+            createButton.textContent = "Replace active link";
+            setMessage(status, "Share link created. Save or copy it now; replacing it will revoke this link.");
+        } catch (error) {
+            setMessage(status, error.message, true);
+        } finally {
+            createButton.disabled = false;
+        }
+    });
+
+    revokeButton.addEventListener("click", async () => {
+        if (!window.confirm("Revoke the active demo link? Anyone using it will lose access.")) return;
+        revokeButton.disabled = true;
+        try {
+            await apiRequest("/api/admin/portfolio-demo", { method: "DELETE" });
+            linkInput.value = "";
+            resultPanel.hidden = true;
+            await loadPortfolioDemoAccess();
+        } catch (error) {
+            setMessage(status, error.message, true);
+        } finally {
+            revokeButton.disabled = false;
+        }
+    });
+
+    document.getElementById("copy-portfolio-demo-link").addEventListener("click", async () => {
+        try {
+            await navigator.clipboard.writeText(linkInput.value);
+            setMessage(status, "Demo link copied.");
+        } catch (error) {
+            setMessage(status, `Could not copy the link: ${error.message}`, true);
+        }
+    });
+}
+
 async function loadAdminAgreements() {
     const list = document.getElementById("admin-agreement-list");
     if (!list) return;
@@ -1478,39 +1762,29 @@ async function loadAdminAgreements() {
             addTextElement(card, "p", agreement.workerPaymentConfirmed
                 ? "Worker confirmed receiving direct payment."
                 : "Worker has not confirmed direct payment.");
-            if (agreement.feeGmd) {
-                addTextElement(card, "p", `GamSkills fee: D${agreement.feeGmd} · ${agreement.feeStatus}`);
-            }
             if (agreement.status === "disputed") {
                 const actions = document.createElement("div");
                 actions.className = "admin-payment-actions";
                 if (agreement.clientPaymentReference && agreement.workerPaymentConfirmed) {
                     const complete = document.createElement("button");
                     complete.type = "button";
-                    complete.textContent = "Resolve as complete; make fee due";
+                    complete.textContent = "Mark job complete";
                     complete.addEventListener("click", async () => {
-                        if (!window.confirm("Mark this directly paid job complete and make the separate GamSkills fee due?")) return;
+                        if (!window.confirm("Mark this directly paid job complete?")) return;
                         await resolveAgreement(agreement.id, { resolution: "release" });
                     });
                     actions.append(complete);
                 }
-                const waive = document.createElement("button");
-                waive.type = "button";
-                waive.className = "secondary-button";
-                waive.textContent = "Close dispute and waive GamSkills fee";
-                waive.addEventListener("click", async () => {
-                    if (!window.confirm("Close this dispute without charging a GamSkills fee? Any refund must be arranged directly between the participants.")) return;
-                    await resolveAgreement(agreement.id, { resolution: "waive-fee" });
+                const close = document.createElement("button");
+                close.type = "button";
+                close.className = "secondary-button";
+                close.textContent = "Close dispute";
+                close.addEventListener("click", async () => {
+                    if (!window.confirm("Close this dispute without confirming the job is complete? Any refund must be arranged directly between the participants.")) return;
+                    await resolveAgreement(agreement.id, { resolution: "close" });
                 });
-                actions.append(waive);
+                actions.append(close);
                 card.append(actions);
-            } else if (agreement.feeCheckoutPending && activeUser.adminLevel === "owner") {
-                addTextElement(card, "p",
-                    "Fee checkout creation is incomplete. Verify no fee was charged before resetting it.");
-                agreementButton(card, "Reset fee checkout after review", async () => {
-                    if (!window.confirm("Confirm that no GamSkills fee payment was completed before resetting this checkout.")) return;
-                    await resolveAgreement(agreement.id, { resolution: "retry-fee-checkout" });
-                });
             }
             list.append(card);
         }
@@ -1527,11 +1801,9 @@ async function resolveAgreement(id, resolution) {
         });
         await loadAdminAgreements();
         setMessage(document.getElementById("page-message"),
-            resolution.resolution === "waive-fee"
-                ? "Dispute closed and GamSkills fee waived. Any job-payment refund is between the participants."
-                : resolution.resolution === "release"
-                    ? "Job marked complete; the separate GamSkills fee is now due."
-                    : "Fee checkout reset after owner review.");
+            resolution.resolution === "close"
+                ? "Dispute closed. Any job-payment refund must be arranged between the participants."
+                : "Job marked complete. No GamSkills platform fee was charged.");
     } catch (error) {
         setMessage(document.getElementById("page-message"), error.message, true);
     }
@@ -1553,8 +1825,10 @@ async function bindAdminPage() {
         loadAdminAgreements()
     ]);
     if (activeUser.adminLevel === "owner") {
+        bindPortfolioDemoAccess();
         await loadAdmins();
         await loadReferrals();
+        await loadPortfolioDemoAccess();
         bindMinorAdminForm();
         bindRecoveryCodeForm();
         bindReferralForm();

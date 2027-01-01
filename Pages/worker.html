@@ -19,13 +19,17 @@
     </header>
     <main class="page-content">
         <a href="/index.html">← Find another worker</a>
+        <aside class="empty-state">
+            <strong>Keep your conversation on GamSkills</strong>
+            <p>Send a request here and continue in your inbox. Your messages give both of you a record of the job and help our support team assist if there is a problem. Worker phone numbers are not shown on public profiles.</p>
+        </aside>
         <p id="worker-profile-message" class="page-message" role="status" aria-live="polite"></p>
         <article id="public-worker-profile" class="public-worker-profile"></article>
     </main>
     <dialog id="request-dialog" class="request-dialog">
         <form id="contact-form">
             <h2>Contact <span id="request-worker-name"></span></h2>
-            <p>Describe the work you need. Your request will appear in your inbox.</p>
+            <p>Describe the work you need. Your request and replies stay in your GamSkills inbox, giving you a record to refer to if you need support.</p>
             <input id="request-worker-id" type="hidden">
             <label for="request-message">Message</label>
             <textarea id="request-message" rows="5" minlength="5" maxlength="2000" required></textarea>

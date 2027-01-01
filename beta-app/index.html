@@ -26,6 +26,8 @@
         <button id="install-app" class="primary-button" type="button" hidden>Install the beta app</button>
         <p id="install-help" class="install-help" hidden></p>
         <p id="app-status" class="status" role="status" aria-live="polite">Checking your account…</p>
+        <button id="enable-notifications" class="notification-permission" type="button" hidden>Enable browser alerts</button>
+        <p id="notification-status" class="status" role="status" aria-live="polite"></p>
 
         <nav class="app-links" aria-label="GamSkills">
             <a class="app-card" href="/index.html">
@@ -36,12 +38,12 @@
             <a id="requests-link" class="app-card" href="/Pages/login_form.html">
                 <span class="card-icon" aria-hidden="true">▤</span>
                 <span><strong>My requests</strong><small>Continue a conversation</small></span>
-                <span aria-hidden="true">›</span>
+                <span class="card-indicator"><span id="requests-count" class="app-count" hidden></span><span aria-hidden="true">›</span></span>
             </a>
             <a id="profile-link" class="app-card" href="/Pages/login_form.html">
                 <span class="card-icon" aria-hidden="true">◉</span>
                 <span><strong>My account</strong><small>Manage your profile</small></span>
-                <span aria-hidden="true">›</span>
+                <span class="card-indicator"><span id="profile-count" class="app-count" hidden></span><span aria-hidden="true">›</span></span>
             </a>
         </nav>
 

@@ -1,6 +1,6 @@
 "use strict";
 
-const CACHE_NAME = "gamskills-beta-shell-v1";
+const CACHE_NAME = "gamskills-beta-shell-v2";
 const APP_SHELL = [
     "/beta-app/",
     "/beta-app/index.html",

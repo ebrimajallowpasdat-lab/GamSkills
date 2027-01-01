@@ -7,7 +7,6 @@ const path = require("node:path");
 const { promisify } = require("node:util");
 const { DatabaseSync } = require("node:sqlite");
 const { InvalidImageError, normalizeImage } = require("./api/media");
-const { WaveApiError, createCheckoutSession, getCheckoutSession } = require("./api/wave");
 
 const scrypt = promisify(crypto.scrypt);
 const ROOT = __dirname;
@@ -129,10 +128,6 @@ function readCookie(request, name) {
 
 function createAppServer(options = {}) {
     const databasePath = options.databasePath || process.env.DATABASE_PATH || path.join(ROOT, "data", "gamskills.sqlite");
-    const waveFetch = options.waveFetch || globalThis.fetch;
-    const waveApiKey = options.waveApiKey || process.env.WAVE_API_KEY || "";
-    const waveCurrency = options.waveCurrency || process.env.WAVE_CURRENCY || "GMD";
-    const publicSiteUrl = options.publicSiteUrl || process.env.PUBLIC_SITE_URL || "";
     if (databasePath !== ":memory:") {
         fs.mkdirSync(path.dirname(databasePath), { recursive: true });
     }
@@ -172,6 +167,21 @@ function createAppServer(options = {}) {
             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             expires_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            destination TEXT NOT NULL CHECK (destination IN ('inbox', 'profile', 'admin')),
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            href TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            read_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS notifications_user_unread_idx
+            ON notifications(user_id, destination, created_at DESC)
+            WHERE read_at IS NULL;
+        CREATE INDEX IF NOT EXISTS notifications_user_created_idx
+            ON notifications(user_id, created_at DESC);
         CREATE TABLE IF NOT EXISTS contact_requests (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             client_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -261,6 +271,16 @@ function createAppServer(options = {}) {
             created_by INTEGER NOT NULL REFERENCES admins(user_id) ON DELETE CASCADE,
             created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS portfolio_demo_links (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_by INTEGER NOT NULL REFERENCES admins(user_id) ON DELETE CASCADE,
+            created_at INTEGER NOT NULL,
+            revoked_at INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS portfolio_demo_single_active_idx
+            ON portfolio_demo_links ((revoked_at IS NULL))
+            WHERE revoked_at IS NULL;
         CREATE TABLE IF NOT EXISTS referral_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             referral_id INTEGER NOT NULL REFERENCES referral_codes(id) ON DELETE CASCADE,
@@ -350,6 +370,205 @@ function createAppServer(options = {}) {
     if (!agreementColumns.has("fee_paid_at")) {
         database.exec("ALTER TABLE work_agreements ADD COLUMN fee_paid_at INTEGER");
     }
+    database.exec(`
+        UPDATE work_agreements
+        SET commission_gmd = CASE WHEN fee_status = 'paid' THEN commission_gmd ELSE 0 END,
+            fee_status = CASE WHEN fee_status = 'due' THEN 'waived' ELSE fee_status END,
+            fee_wave_checkout_id = NULL,
+            fee_wave_launch_url = NULL
+        WHERE fee_status = 'due'
+            OR fee_wave_checkout_id IS NOT NULL
+            OR fee_wave_launch_url IS NOT NULL
+    `);
+    database.exec(`
+        CREATE TRIGGER IF NOT EXISTS notify_new_work_request
+        AFTER INSERT ON contact_requests
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.worker_id, 'inbox', 'New work request',
+                'A client sent you a work request.', '/Pages/inbox.html', NEW.created_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_new_worker_application
+        AFTER INSERT ON worker_profiles
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            SELECT user_id, 'admin', 'New worker application',
+                'A worker profile is waiting for review.', '/Pages/admin.html',
+                COALESCE(NEW.reviewed_at, CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+            FROM admins;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_worker_application_status
+        AFTER UPDATE OF application_status ON worker_profiles
+        WHEN OLD.application_status IS NOT NEW.application_status
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.user_id, 'profile', 'Application update',
+                CASE NEW.application_status
+                    WHEN 'approved' THEN 'Your worker application was approved.'
+                    WHEN 'rejected' THEN 'Your worker application needs changes.'
+                    ELSE 'Your worker application is waiting for review.'
+                END, '/Pages/profile.html',
+                COALESCE(NEW.reviewed_at, CAST(strftime('%s', 'now') AS INTEGER) * 1000));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_client_request_status
+        AFTER UPDATE OF status ON contact_requests
+        WHEN OLD.status IS NOT NEW.status
+            AND (NEW.status = 'accepted' OR (NEW.status = 'closed' AND NOT EXISTS (
+                SELECT 1 FROM work_agreements a
+                WHERE a.request_id = NEW.id AND a.status IN ('released', 'refunded')
+            )))
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.client_id, 'inbox', 'Request update',
+                CASE NEW.status WHEN 'accepted' THEN 'A worker accepted your request.'
+                    ELSE 'Your request was closed.' END,
+                '/Pages/inbox.html', CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_new_conversation_message
+        AFTER INSERT ON request_messages
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            SELECT CASE WHEN NEW.sender_id = r.client_id THEN r.worker_id ELSE r.client_id END,
+                'inbox', 'New message', 'You received a new message about a work request.',
+                '/Pages/inbox.html', NEW.created_at
+            FROM contact_requests r
+            WHERE r.id = NEW.request_id
+                AND NEW.sender_id IN (r.client_id, r.worker_id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_client_new_job_offer
+        AFTER INSERT ON work_agreements
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.client_id, 'inbox', 'Job price sent',
+                'A worker sent you a job price to review.', '/Pages/inbox.html', NEW.created_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_client_updated_job_offer
+        AFTER UPDATE OF amount_gmd, scope ON work_agreements
+        WHEN NEW.status = 'proposed'
+            AND (OLD.amount_gmd IS NOT NEW.amount_gmd OR OLD.scope IS NOT NEW.scope)
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.client_id, 'inbox', 'Job price updated',
+                'A worker updated the proposed job price or details.',
+                '/Pages/inbox.html', NEW.updated_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_worker_job_agreed
+        AFTER UPDATE OF status ON work_agreements
+        WHEN OLD.status IS NOT NEW.status AND NEW.status = 'agreed'
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.worker_id, 'inbox', 'Job price accepted',
+                'The client accepted your proposed job price.', '/Pages/inbox.html', NEW.updated_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_client_job_started
+        AFTER UPDATE OF status ON work_agreements
+        WHEN OLD.status IS NOT NEW.status AND NEW.status = 'in_progress'
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.client_id, 'inbox', 'Work started',
+                'The worker started your agreed job.', '/Pages/inbox.html', NEW.updated_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_client_work_submitted
+        AFTER UPDATE OF status ON work_agreements
+        WHEN OLD.status IS NOT NEW.status AND NEW.status = 'submitted'
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.client_id, 'inbox', 'Work ready for review',
+                'The worker submitted the completed job for your review.',
+                '/Pages/inbox.html', NEW.updated_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_worker_payment_reported
+        AFTER UPDATE OF client_payment_reference ON work_agreements
+        WHEN OLD.client_payment_reference IS NOT NEW.client_payment_reference
+            AND NEW.client_payment_reference <> ''
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.worker_id, 'inbox', 'Payment reported',
+                'The client reported paying you directly. Check your account before confirming.',
+                '/Pages/inbox.html', NEW.updated_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_client_payment_confirmed
+        AFTER UPDATE OF worker_payment_confirmed_at ON work_agreements
+        WHEN OLD.worker_payment_confirmed_at IS NOT NEW.worker_payment_confirmed_at
+            AND NEW.worker_payment_confirmed_at IS NOT NULL
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.client_id, 'inbox', 'Payment confirmed',
+                'The worker confirmed receiving your direct payment.',
+                '/Pages/inbox.html', NEW.updated_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_worker_job_completed
+        AFTER UPDATE OF status ON work_agreements
+        WHEN OLD.status IS NOT NEW.status AND NEW.status = 'released'
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.worker_id, 'inbox', 'Job approved',
+                'The client approved the completed job.', '/Pages/inbox.html', NEW.updated_at);
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.client_id, 'inbox', 'Job marked complete',
+                'The job was marked complete.', '/Pages/inbox.html', NEW.updated_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_disputed_job
+        AFTER UPDATE OF status ON work_agreements
+        WHEN OLD.status IS NOT NEW.status AND NEW.status = 'disputed'
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.worker_id, 'inbox', 'Job dispute reported',
+                'A client reported an issue with an active job.',
+                '/Pages/inbox.html', NEW.updated_at);
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            SELECT user_id, 'admin', 'New job dispute',
+                'A client reported an issue that needs review.',
+                '/Pages/admin.html', NEW.updated_at
+            FROM admins;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_closed_dispute
+        AFTER UPDATE OF status ON work_agreements
+        WHEN OLD.status IS NOT NEW.status AND NEW.status = 'refunded'
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.client_id, 'inbox', 'Dispute closed',
+                'An administrator closed the job dispute.',
+                '/Pages/inbox.html', NEW.updated_at);
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.worker_id, 'inbox', 'Dispute closed',
+                'An administrator closed the job dispute.',
+                '/Pages/inbox.html', NEW.updated_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_new_customer_care_message
+        AFTER INSERT ON customer_care_submissions
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            SELECT user_id, 'admin', 'New customer-care message',
+                'A customer sent a support message, suggestion, or feedback.',
+                '/Pages/admin.html', NEW.created_at
+            FROM admins;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS notify_worker_new_review
+        AFTER INSERT ON worker_reviews
+        BEGIN
+            INSERT INTO notifications (user_id, destination, title, body, href, created_at)
+            VALUES (NEW.worker_id, 'inbox', 'New client review',
+                'A client left a rating and feedback for your work.',
+                '/Pages/inbox.html', NEW.created_at);
+        END;
+    `);
 
     function loadUser(request) {
         const token = readCookie(request, SESSION_COOKIE);
@@ -427,25 +646,25 @@ function createAppServer(options = {}) {
 
     function releaseAgreement(agreementId, expectedStatus) {
         const agreement = database.prepare(`
-            SELECT request_id, amount_gmd, client_payment_reference, worker_payment_confirmed_at
+            SELECT request_id, client_payment_reference, worker_payment_confirmed_at
             FROM work_agreements WHERE id = ? AND status = ?
         `).get(agreementId, expectedStatus);
         if (!agreement) throw new HttpError(409, "This agreement can no longer be completed.");
         if (!agreement.client_payment_reference || !agreement.worker_payment_confirmed_at) {
             throw new HttpError(409, "The worker must confirm direct payment before this job can be approved.");
         }
-        const commissionGmd = Math.floor(Number(agreement.amount_gmd) * 0.1);
-        const feeStatus = commissionGmd > 0 ? "due" : "not_due";
-        const workerCreditGmd = 0;
         database.exec("BEGIN");
         try {
             const updated = database.prepare(`
                 UPDATE work_agreements
-                SET status = 'released', commission_gmd = ?, worker_credit_gmd = 0,
-                    fee_status = ?, updated_at = ?
+                SET status = 'released',
+                    commission_gmd = CASE WHEN fee_status = 'paid' THEN commission_gmd ELSE 0 END,
+                    worker_credit_gmd = 0,
+                    fee_status = CASE WHEN fee_status = 'paid' THEN 'paid' ELSE 'not_due' END,
+                    fee_wave_checkout_id = NULL, fee_wave_launch_url = NULL, updated_at = ?
                 WHERE id = ? AND status = ? AND client_payment_reference <> ''
                     AND worker_payment_confirmed_at IS NOT NULL
-            `).run(commissionGmd, feeStatus, Date.now(), agreementId, expectedStatus);
+            `).run(Date.now(), agreementId, expectedStatus);
             if (!Number(updated.changes)) throw new HttpError(409, "This agreement can no longer release funds.");
             database.prepare("UPDATE contact_requests SET status = 'closed' WHERE id = ?")
                 .run(agreement.request_id);
@@ -454,7 +673,6 @@ function createAppServer(options = {}) {
             database.exec("ROLLBACK");
             throw error;
         }
-        return { commissionGmd, workerCreditGmd };
     }
 
     async function handleApi(request, response, url) {
@@ -462,6 +680,81 @@ function createAppServer(options = {}) {
 
         if (pathname === "/api/health" && request.method === "GET") {
             sendJson(response, 200, { status: "ok" });
+            return;
+        }
+
+        if (pathname === "/api/notifications" && request.method === "GET") {
+            const user = requireUser(request, response);
+            if (!user) return;
+            const notifications = database.prepare(`
+                SELECT id, destination, title, body, href, created_at, read_at
+                FROM notifications WHERE user_id = ?
+                ORDER BY created_at DESC, id DESC LIMIT 30
+            `).all(user.id).map(item => ({
+                id: Number(item.id),
+                destination: item.destination,
+                title: item.title,
+                body: item.body,
+                href: item.href,
+                createdAt: new Date(item.created_at).toISOString(),
+                read: item.read_at !== null
+            }));
+            const unreadByDestination = { inbox: 0, profile: 0, admin: 0 };
+            const counts = database.prepare(`
+                SELECT destination, COUNT(*) AS count
+                FROM notifications WHERE user_id = ? AND read_at IS NULL
+                GROUP BY destination
+            `).all(user.id);
+            for (const count of counts) {
+                unreadByDestination[count.destination] = Number(count.count);
+            }
+            sendJson(response, 200, {
+                notifications,
+                unreadCount: Object.values(unreadByDestination).reduce((total, count) => total + count, 0),
+                unreadByDestination
+            }, { "Cache-Control": "private, no-store" });
+            return;
+        }
+
+        const notificationReadMatch = pathname.match(/^\/api\/notifications\/(\d+)\/read$/);
+        if (notificationReadMatch && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user) return;
+            const notificationId = Number(notificationReadMatch[1]);
+            const updated = database.prepare(`
+                UPDATE notifications SET read_at = ?
+                WHERE id = ? AND user_id = ? AND read_at IS NULL
+            `).run(Date.now(), notificationId, user.id);
+            if (!Number(updated.changes) && !database.prepare(`
+                SELECT 1 FROM notifications WHERE id = ? AND user_id = ?
+            `).get(notificationId, user.id)) {
+                throw new HttpError(404, "Notification not found.");
+            }
+            sendJson(response, 200, { id: notificationId, read: true });
+            return;
+        }
+
+        if (pathname === "/api/notifications/read-all" && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user) return;
+            const updated = database.prepare(`
+                UPDATE notifications SET read_at = ?
+                WHERE user_id = ? AND read_at IS NULL
+            `).run(Date.now(), user.id);
+            sendJson(response, 200, { updated: Number(updated.changes) });
+            return;
+        }
+
+        if (pathname === "/api/portfolio-demo/validate" && request.method === "GET") {
+            const token = searchParams.get("key") || "";
+            const tokenHash = /^[A-Za-z0-9_-]{43}$/.test(token)
+                ? crypto.createHash("sha256").update(token).digest("hex")
+                : "";
+            const activeLink = tokenHash && database.prepare(`
+                SELECT 1 FROM portfolio_demo_links WHERE token_hash = ? AND revoked_at IS NULL
+            `).get(tokenHash);
+            if (!activeLink) throw new HttpError(404, "This demo link is invalid or has been revoked.");
+            sendJson(response, 200, { valid: true });
             return;
         }
 
@@ -622,11 +915,15 @@ function createAppServer(options = {}) {
         }
 
         if (pathname === "/api/auth/register" && request.method === "POST") {
-            const body = await readJson(request);
+            const body = await readJson(request, Math.ceil(MAX_PROFILE_IMAGE_BYTES * 4 / 3) + MAX_BODY_BYTES);
             const role = body.role;
             if (role !== "client" && role !== "worker") {
                 throw new HttpError(400, "Choose client or worker account type.");
             }
+            if (role === "worker" && !body.image) {
+                throw new HttpError(400, "A profile photo is required for worker accounts.");
+            }
+            const avatarData = role === "worker" ? await normalizeImage(body.image) : null;
             const name = validateText(body.name, "Name", 2, 80);
             const phone = validatePhone(body.phone);
             const password = validateText(body.password, "Password", 8, 128);
@@ -648,9 +945,11 @@ function createAppServer(options = {}) {
             try {
                 database.exec("BEGIN");
                 const result = database.prepare(`
-                    INSERT INTO users (name, phone, password_salt, password_hash, role, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                `).run(name, phone, salt, passwordHash, role, Date.now());
+                    INSERT INTO users
+                        (name, phone, password_salt, password_hash, role, created_at, avatar_data, avatar_mime)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                `).run(name, phone, salt, passwordHash, role, Date.now(),
+                    avatarData, avatarData ? "image/jpeg" : null);
                 userId = Number(result.lastInsertRowid);
                 if (profile) {
                     database.prepare(`
@@ -1017,6 +1316,59 @@ function createAppServer(options = {}) {
             return;
         }
 
+        if (pathname === "/api/admin/portfolio-demo" && request.method === "GET") {
+            const user = requireUser(request, response);
+            if (!user || !requireAdminLevel(user, "owner", response)) return;
+            const activeLink = database.prepare(`
+                SELECT created_at FROM portfolio_demo_links
+                WHERE revoked_at IS NULL ORDER BY id DESC LIMIT 1
+            `).get();
+            sendJson(response, 200, {
+                active: Boolean(activeLink),
+                createdAt: activeLink ? new Date(activeLink.created_at).toISOString() : null
+            });
+            return;
+        }
+
+        if (pathname === "/api/admin/portfolio-demo" && request.method === "POST") {
+            const user = requireUser(request, response);
+            if (!user || !requireAdminLevel(user, "owner", response)) return;
+            const token = crypto.randomBytes(32).toString("base64url");
+            const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+            const createdAt = Date.now();
+            database.exec("BEGIN");
+            try {
+                database.prepare(`
+                    UPDATE portfolio_demo_links SET revoked_at = ?
+                    WHERE revoked_at IS NULL
+                `).run(createdAt);
+                database.prepare(`
+                    INSERT INTO portfolio_demo_links (token_hash, created_by, created_at)
+                    VALUES (?, ?, ?)
+                `).run(tokenHash, user.id, createdAt);
+                database.exec("COMMIT");
+            } catch (error) {
+                database.exec("ROLLBACK");
+                throw error;
+            }
+            sendJson(response, 201, {
+                shareUrl: `/portfolio-demo?key=${encodeURIComponent(token)}`,
+                createdAt: new Date(createdAt).toISOString()
+            });
+            return;
+        }
+
+        if (pathname === "/api/admin/portfolio-demo" && request.method === "DELETE") {
+            const user = requireUser(request, response);
+            if (!user || !requireAdminLevel(user, "owner", response)) return;
+            database.prepare(`
+                UPDATE portfolio_demo_links SET revoked_at = ?
+                WHERE revoked_at IS NULL
+            `).run(Date.now());
+            sendJson(response, 200, { active: false });
+            return;
+        }
+
         if (pathname === "/api/admin/referrals" && request.method === "POST") {
             const user = requireUser(request, response);
             if (!user || !requireAdminLevel(user, "owner", response)) return;
@@ -1253,7 +1605,6 @@ function createAppServer(options = {}) {
                            a.amount_gmd, a.scope AS agreement_scope, a.status AS agreement_status,
                            NULL AS worker_payment_phone,
                            a.client_payment_reference, a.worker_payment_confirmed_at,
-                           a.commission_gmd, a.fee_status, a.fee_wave_launch_url,
                            a.dispute_reason,
                            EXISTS(SELECT 1 FROM worker_reviews v WHERE v.request_id = r.id) AS has_review
                     FROM contact_requests r
@@ -1273,7 +1624,6 @@ function createAppServer(options = {}) {
                            p.skill, p.location, a.id AS agreement_id,
                            a.amount_gmd, a.scope AS agreement_scope, a.status AS agreement_status,
                            a.client_payment_reference, a.worker_payment_confirmed_at,
-                           a.commission_gmd, a.fee_status, a.fee_wave_launch_url,
                            a.dispute_reason,
                            EXISTS(SELECT 1 FROM worker_reviews v WHERE v.request_id = r.id) AS has_review
                     FROM contact_requests r
@@ -1302,12 +1652,9 @@ function createAppServer(options = {}) {
                         id: Number(row.agreement_id),
                         amountGmd: Number(row.amount_gmd),
                         scope: row.agreement_scope,
-                        status: row.agreement_status,
+                        status: row.agreement_status === "refunded" ? "closed" : row.agreement_status,
                         clientPaymentReference: row.client_payment_reference,
                         workerPaymentConfirmed: Boolean(row.worker_payment_confirmed_at),
-                        feeGmd: Number(row.commission_gmd),
-                        feeStatus: row.fee_status,
-                        feeCheckoutUrl: row.fee_wave_launch_url,
                         disputeReason: row.dispute_reason
                     } : null
                 }))
@@ -1517,73 +1864,6 @@ function createAppServer(options = {}) {
             return;
         }
 
-        const feeCheckoutMatch = pathname.match(/^\/api\/agreements\/(\d+)\/fee-checkout$/);
-        if (feeCheckoutMatch && request.method === "POST") {
-            const user = requireUser(request, response);
-            if (!user || !requireRole(user, "client", response)) return;
-            const agreement = database.prepare(`
-                SELECT id, commission_gmd, status, fee_status,
-                       fee_wave_checkout_id, fee_wave_launch_url
-                FROM work_agreements WHERE id = ? AND client_id = ?
-            `).get(Number(feeCheckoutMatch[1]), user.id);
-            if (!agreement) throw new HttpError(404, "Agreement not found.");
-            if (agreement.status !== "released" || agreement.fee_status !== "due") {
-                throw new HttpError(409, "The GamSkills service fee is not due for this job.");
-            }
-            if (agreement.fee_wave_checkout_id && agreement.fee_wave_launch_url) {
-                sendJson(response, 200, { checkoutUrl: agreement.fee_wave_launch_url });
-                return;
-            }
-            if (agreement.fee_wave_checkout_id === "pending") {
-                throw new HttpError(409, "This fee checkout is being verified. Contact support before retrying.");
-            }
-            if (!waveApiKey) {
-                throw new HttpError(503, "GamSkills fee checkout is not configured. The owner must add WAVE_API_KEY in deployment secrets.");
-            }
-            if (!/^[A-Z]{3}$/.test(waveCurrency)) throw new HttpError(500, "WAVE_CURRENCY must be a three-letter ISO code.");
-            const fallbackOrigin = `${request.socket.encrypted ? "https" : "http"}://${request.headers.host}`;
-            let origin;
-            try {
-                const configuredUrl = new URL(publicSiteUrl || fallbackOrigin);
-                if (!["http:", "https:"].includes(configuredUrl.protocol)) throw new Error("Invalid protocol.");
-                origin = configuredUrl.origin;
-            } catch {
-                throw new HttpError(500, "Set PUBLIC_SITE_URL to the public GamSkills website URL.");
-            }
-            const locked = database.prepare(`
-                UPDATE work_agreements SET fee_wave_checkout_id = 'pending', updated_at = ?
-                WHERE id = ? AND status = 'released' AND fee_status = 'due'
-                    AND fee_wave_checkout_id IS NULL
-            `).run(Date.now(), agreement.id);
-            if (!Number(locked.changes)) throw new HttpError(409, "This fee checkout has already changed.");
-            let checkout;
-            try {
-                checkout = await createCheckoutSession(waveApiKey, {
-                    amount: agreement.commission_gmd,
-                    currency: waveCurrency,
-                    clientReference: `gamskills-fee-${agreement.id}`,
-                    successUrl: `${origin}/Pages/inbox.html?agreement=${agreement.id}`,
-                    errorUrl: `${origin}/Pages/inbox.html?agreement=${agreement.id}&payment=failed`
-                }, waveFetch);
-            } catch (error) {
-                if (error instanceof WaveApiError) {
-                    database.prepare(`
-                        UPDATE work_agreements SET fee_wave_checkout_id = NULL, updated_at = ?
-                        WHERE id = ? AND fee_wave_checkout_id = 'pending'
-                    `).run(Date.now(), agreement.id);
-                    throw new HttpError(502, error.message);
-                }
-                throw error;
-            }
-            database.prepare(`
-                UPDATE work_agreements
-                SET fee_wave_checkout_id = ?, fee_wave_launch_url = ?, updated_at = ?
-                WHERE id = ? AND fee_wave_checkout_id = 'pending'
-            `).run(checkout.id, checkout.launchUrl, Date.now(), agreement.id);
-            sendJson(response, 200, { checkoutUrl: checkout.launchUrl });
-            return;
-        }
-
         const agreementMatch = pathname.match(/^\/api\/agreements\/(\d+)$/);
         if (agreementMatch && request.method === "GET") {
             const user = requireUser(request, response);
@@ -1598,34 +1878,6 @@ function createAppServer(options = {}) {
                 user.id !== agreement.client_id && user.id !== agreement.worker_id)) {
                 throw new HttpError(404, "Agreement not found.");
             }
-            let feePaymentStatus = agreement.fee_status === "paid" ? "succeeded" : null;
-            if (agreement.fee_status === "due" &&
-                agreement.fee_wave_checkout_id &&
-                agreement.fee_wave_checkout_id !== "pending" &&
-                waveApiKey) {
-                let checkout;
-                try {
-                    checkout = await getCheckoutSession(
-                        waveApiKey, agreement.fee_wave_checkout_id, waveFetch);
-                } catch (error) {
-                    if (error instanceof WaveApiError) throw new HttpError(502, error.message);
-                    throw error;
-                }
-                if (checkout.client_reference !== `gamskills-fee-${agreement.id}` ||
-                    String(checkout.amount) !== String(agreement.commission_gmd) ||
-                    checkout.currency !== waveCurrency) {
-                    throw new HttpError(502, "Wave payment details do not match the GamSkills fee.");
-                }
-                feePaymentStatus = checkout.payment_status;
-                if (checkout.checkout_status === "complete" && checkout.payment_status === "succeeded") {
-                    database.prepare(`
-                        UPDATE work_agreements
-                        SET fee_status = 'paid', fee_paid_at = ?, updated_at = ?
-                        WHERE id = ? AND status = 'released' AND fee_status = 'due'
-                    `).run(Date.now(), Date.now(), agreement.id);
-                    agreement.fee_status = "paid";
-                }
-            }
             const evidence = database.prepare(`
                 SELECT id, kind, image_mime, caption, created_at FROM work_evidence
                 WHERE agreement_id = ? ORDER BY kind
@@ -1636,7 +1888,7 @@ function createAppServer(options = {}) {
                     requestId: Number(agreement.request_id),
                     amountGmd: Number(agreement.amount_gmd),
                     scope: agreement.scope,
-                    status: agreement.status,
+                    status: agreement.status === "refunded" ? "closed" : agreement.status,
                     disputeReason: agreement.dispute_reason,
                     workerPaymentPhone: user.role === "client" &&
                         ["agreed", "in_progress", "submitted"].includes(agreement.status)
@@ -1644,10 +1896,6 @@ function createAppServer(options = {}) {
                         : null,
                     clientPaymentReference: agreement.client_payment_reference,
                     workerPaymentConfirmed: Boolean(agreement.worker_payment_confirmed_at),
-                    commissionGmd: Number(agreement.commission_gmd),
-                    feeStatus: agreement.fee_status,
-                    feeCheckoutUrl: agreement.fee_wave_launch_url,
-                    feePaymentStatus,
                     evidence: evidence.map(item => ({
                         id: Number(item.id),
                         kind: item.kind,
@@ -1753,8 +2001,8 @@ function createAppServer(options = {}) {
             if (!agreement.client_payment_reference || !agreement.worker_payment_confirmed_at) {
                 throw new HttpError(409, "Wait for the worker to confirm they received your direct payment.");
             }
-            const completion = releaseAgreement(agreement.id, "submitted");
-            sendJson(response, 200, { status: "released", ...completion });
+            releaseAgreement(agreement.id, "submitted");
+            sendJson(response, 200, { status: "released" });
             return;
         }
 
@@ -1779,8 +2027,7 @@ function createAppServer(options = {}) {
             const agreements = database.prepare(`
                 SELECT a.id, a.request_id, a.client_id, a.worker_id, a.amount_gmd, a.status,
                        a.dispute_reason, a.client_payment_reference,
-                       a.worker_payment_confirmed_at, a.commission_gmd,
-                       a.fee_status, a.fee_wave_checkout_id, a.created_at,
+                       a.worker_payment_confirmed_at, a.created_at,
                        c.name AS client_name, w.name AS worker_name
                 FROM work_agreements a
                 JOIN users c ON c.id = a.client_id JOIN users w ON w.id = a.worker_id
@@ -1791,13 +2038,10 @@ function createAppServer(options = {}) {
                 clientName: item.client_name,
                 workerName: item.worker_name,
                 amountGmd: Number(item.amount_gmd),
-                status: item.status,
+                status: item.status === "refunded" ? "closed" : item.status,
                 disputeReason: item.dispute_reason,
                 clientPaymentReference: item.client_payment_reference,
                 workerPaymentConfirmed: Boolean(item.worker_payment_confirmed_at),
-                feeGmd: Number(item.commission_gmd),
-                feeStatus: item.fee_status,
-                feeCheckoutPending: item.fee_wave_checkout_id === "pending",
                 createdAt: new Date(item.created_at).toISOString()
             }));
             sendJson(response, 200, { agreements });
@@ -1810,28 +2054,17 @@ function createAppServer(options = {}) {
             if (!user || !requireRole(user, "admin", response)) return;
             const body = await readJson(request);
             const agreementId = Number(adminAgreementMatch[1]);
-            if (body.resolution === "retry-fee-checkout") {
-                if (!requireAdminLevel(user, "owner", response)) return;
-                const reset = database.prepare(`
-                    UPDATE work_agreements
-                    SET fee_wave_checkout_id = NULL, fee_wave_launch_url = NULL, updated_at = ?
-                    WHERE id = ? AND status = 'released' AND fee_status = 'due'
-                        AND fee_wave_checkout_id = 'pending'
-                `).run(Date.now(), agreementId);
-                if (!Number(reset.changes)) throw new HttpError(409, "This fee checkout is not available for retry.");
-                sendJson(response, 200, { feeStatus: "due" });
-                return;
-            }
             if (body.resolution === "release") {
-                const completion = releaseAgreement(agreementId, "disputed");
-                sendJson(response, 200, { status: "released", ...completion });
+                releaseAgreement(agreementId, "disputed");
+                sendJson(response, 200, { status: "released" });
                 return;
             }
-            if (body.resolution === "waive-fee") {
+            if (body.resolution === "close") {
                 const updated = database.prepare(`
                     UPDATE work_agreements
                     SET status = 'refunded', commission_gmd = 0, worker_credit_gmd = 0,
-                        fee_status = 'waived', updated_at = ?
+                        fee_status = 'waived', fee_wave_checkout_id = NULL,
+                        fee_wave_launch_url = NULL, updated_at = ?
                     WHERE id = ? AND status = 'disputed'
                 `).run(Date.now(), agreementId);
                 if (!Number(updated.changes)) throw new HttpError(409, "This disputed agreement is no longer available.");
@@ -1839,10 +2072,10 @@ function createAppServer(options = {}) {
                     UPDATE contact_requests SET status = 'closed'
                     WHERE id = (SELECT request_id FROM work_agreements WHERE id = ?)
                 `).run(agreementId);
-                sendJson(response, 200, { status: "refunded", feeStatus: "waived" });
+                sendJson(response, 200, { status: "closed" });
                 return;
             }
-            throw new HttpError(400, "Choose a completion or waive-fee resolution.");
+            throw new HttpError(400, "Choose a complete-job or close-dispute resolution.");
         }
 
         const requestMatch = pathname.match(/^\/api\/requests\/(\d+)$/);
@@ -1937,7 +2170,7 @@ function createAppServer(options = {}) {
                 await handleApi(request, response, url);
                 return;
             }
-            await serveStatic(request, response, url.pathname);
+            await serveStatic(request, response, url.pathname, url);
         } catch (error) {
             if (response.headersSent) {
                 response.destroy(error);
@@ -1952,10 +2185,27 @@ function createAppServer(options = {}) {
         }
     });
 
-    async function serveStatic(request, response, pathname) {
+    async function serveStatic(request, response, pathname, url) {
         if (request.method !== "GET" && request.method !== "HEAD") {
             sendJson(response, 405, { error: "Method not allowed." });
             return;
+        }
+        const isPortfolioDemoRoute = pathname === "/portfolio-demo";
+        if (isPortfolioDemoRoute) {
+            const token = url.searchParams.get("key") || "";
+            const tokenHash = /^[A-Za-z0-9_-]{43}$/.test(token)
+                ? crypto.createHash("sha256").update(token).digest("hex")
+                : "";
+            const activeLink = tokenHash && database.prepare(`
+                SELECT 1 FROM portfolio_demo_links WHERE token_hash = ? AND revoked_at IS NULL
+            `).get(tokenHash);
+            if (!activeLink) {
+                response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+                response.end(request.method === "HEAD" ? undefined : "This demo link is invalid or has been revoked.");
+                return;
+            }
+            pathname = "/Pages/demo.html";
+            response.setHeader("Referrer-Policy", "no-referrer");
         }
         if (pathname === "/Pages/profile.html") {
             const user = loadUser(request);
@@ -1980,6 +2230,11 @@ function createAppServer(options = {}) {
             decodedPath = decodeURIComponent(pathname);
         } catch {
             sendJson(response, 400, { error: "Invalid URL." });
+            return;
+        }
+        if (decodedPath === "/Pages/demo.html" && !isPortfolioDemoRoute) {
+            response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+            response.end(request.method === "HEAD" ? undefined : "This demo is only available through an active share link.");
             return;
         }
         if (decodedPath.includes("\\") || decodedPath.split("/").some(part => part === "." || part === "..")) {
@@ -2017,7 +2272,7 @@ function createAppServer(options = {}) {
         response.writeHead(200, {
             "Content-Type": contentType,
             "Content-Length": file.length,
-            "Cache-Control": pathname === "/Pages/admin.html" ? "no-store" : "no-cache",
+            "Cache-Control": pathname === "/Pages/admin.html" || isPortfolioDemoRoute ? "no-store" : "no-cache",
             ...(pathname === "/beta-app/sw.js" ? { "Service-Worker-Allowed": "/" } : {})
         });
         response.end(request.method === "HEAD" ? undefined : file);

@@ -39,10 +39,27 @@
         </section>
         <section class="admin-section">
             <h2>Agreements and disputes</h2>
-            <p>GamSkills does not receive or hold job payments. Clients pay workers directly; both parties confirm the transfer in the app. For disputes, review the evidence and conversation, then mark the job complete (making the separate 2% fee due) or waive the fee. Any direct-payment refund must be arranged by the client and worker.</p>
+            <p>Clients pay workers directly; GamSkills does not collect the job price or charge a platform fee. For disputes, review the evidence and conversation, then mark the job complete or close the dispute. Any direct-payment refund must be arranged by the client and worker.</p>
             <section id="admin-agreement-list" class="application-list" aria-label="Work agreements"></section>
         </section>
         <section id="admin-management" class="admin-section" hidden>
+            <h2>Portfolio demo link</h2>
+            <p>Create a shareable link to the sample GamSkills marketplace demo. Anyone with the link can open it; creating a replacement revokes the previous link.</p>
+            <section id="portfolio-demo-access" class="application-card">
+                <p id="portfolio-demo-status" class="page-message" role="status" aria-live="polite"></p>
+                <div class="dialog-actions">
+                    <button id="create-portfolio-demo-link" type="button" disabled>Create share link</button>
+                    <button id="revoke-portfolio-demo-link" type="button" class="secondary-button" disabled hidden>Revoke active link</button>
+                </div>
+                <div id="portfolio-demo-link-result" hidden>
+                    <label for="portfolio-demo-link">Shareable demo link</label>
+                    <input id="portfolio-demo-link" type="url" readonly>
+                    <div class="dialog-actions">
+                        <button id="copy-portfolio-demo-link" type="button">Copy link</button>
+                        <a id="open-portfolio-demo-link" class="button-link" target="_blank" rel="noopener">Open demo</a>
+                    </div>
+                </div>
+            </section>
             <h2>Referral links</h2>
             <p>Create a tracked link for a promoter. Visits and sign-ups are attributed to the promoter name and phone number you enter.</p>
             <form id="referral-form" class="admin-form">
